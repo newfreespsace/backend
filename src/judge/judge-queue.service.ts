@@ -6,6 +6,7 @@ import { logger } from "@/logger";
 import { RedisService } from "@/redis/redis.service";
 import { MetricsService } from "@/metrics/metrics.service";
 import type { HackDispatcher } from "@/hack/hack.types";
+import type { ExtraTestDispatcher, ExtraTestPlan } from "@/hack/extra-test.types";
 
 import { JudgeTaskService } from "./judge-task-service.interface";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
@@ -35,7 +36,9 @@ export interface QueuedJudgeTaskMeta extends JudgeTaskMeta {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-empty-interface
-export interface JudgeTaskExtraInfo {}
+export interface JudgeTaskExtraInfo {
+  extraTests?: ExtraTestPlan;
+}
 
 // Extra info is also send to judge client while ONLY meta is used to identity the task
 export class JudgeTask<ExtraInfo extends JudgeTaskExtraInfo> implements JudgeTaskMeta {
@@ -56,11 +59,14 @@ export class JudgeTask<ExtraInfo extends JudgeTaskExtraInfo> implements JudgeTas
 }
 
 const REDIS_KEY_JUDGE_QUEUE = "judge-queue";
+const REDIS_KEY_EXTRA_TEST_QUEUE = "judge-queue-extra-tests-v1";
 const REDIS_CONSUME_TIMEOUT = 10;
 
 @Injectable()
 export class JudgeQueueService {
   hackDispatcher?: HackDispatcher;
+
+  extraTestDispatcher?: ExtraTestDispatcher;
 
   private readonly redisForPush: Redis;
 
@@ -87,11 +93,17 @@ export class JudgeQueueService {
     this.taskServices.set(taskType, service);
   }
 
-  async pushTask(taskId: string, type: JudgeTaskType, priority: number, repush = false): Promise<void> {
+  async pushTask(
+    taskId: string,
+    type: JudgeTaskType,
+    priority: number,
+    repush = false,
+    extraTests = false
+  ): Promise<void> {
     if (repush) logger.verbose(`Repush judge task: { taskId: ${taskId}, type: ${type}, priority: ${priority} }`);
     else logger.verbose(`New judge task: { taskId: ${taskId}, type: ${type}, priority: ${priority} }`);
     await this.redisForPush.zadd(
-      REDIS_KEY_JUDGE_QUEUE,
+      extraTests ? REDIS_KEY_EXTRA_TEST_QUEUE : REDIS_KEY_JUDGE_QUEUE,
       priority,
       JSON.stringify({
         taskId,
@@ -101,12 +113,13 @@ export class JudgeQueueService {
     );
   }
 
-  async consumeTask(): Promise<JudgeTask<JudgeTaskExtraInfo>> {
+  async consumeTask(extraTests = false): Promise<JudgeTask<JudgeTaskExtraInfo>> {
     logger.verbose("Consuming task queue");
 
     // ioredis's definition doesn't have bzpopmin method
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const redisResponse: [key: string, element: string, score: string] = await (this.redisForConsume as any).bzpopmin(
+      ...(extraTests ? [REDIS_KEY_EXTRA_TEST_QUEUE] : []),
       REDIS_KEY_JUDGE_QUEUE,
       REDIS_CONSUME_TIMEOUT
     );

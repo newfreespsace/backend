@@ -572,18 +572,20 @@ export class SubmissionController {
       : hideTestcaseDetails
       ? this.sanitizeSubmissionTestcaseDetails(rawProgress)
       : rawProgress;
+    const watchChanges = !hideNoiResult && (await this.submissionService.watchesExtraTests(problem, submission));
 
     return {
       meta: visibleMeta,
       content: submissionDetail.content,
       progress: visibleProgress,
       progressSubscriptionKey:
-        !pending || hideNoiResult
+        (!pending && !watchChanges) || hideNoiResult
           ? null
           : this.submissionProgressGateway.encodeSubscription({
               type: SubmissionProgressSubscriptionType.Detail,
               viewerId: currentUser.id,
               submissionIds: [submission.id],
+              watchChanges: watchChanges || undefined,
               hideTestcaseDetailsSubmissionIds: hideTestcaseDetails ? [submission.id] : []
             }),
       permissionRejudge,

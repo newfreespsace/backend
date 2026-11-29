@@ -13,6 +13,9 @@ export class ProblemHackProfileEntity {
   @Column({ default: false })
   enabled: boolean;
 
+  @Column({ default: false })
+  extraTestsEnabled?: boolean;
+
   @Column({ default: 1048576 })
   inputLimit: number;
 
@@ -67,6 +70,13 @@ export class HackAttemptEntity {
 
   @Column({ type: "char", length: 64 })
   inputHash: string;
+
+  @Column({ type: "varchar", length: 64, nullable: true })
+  extraTestsConfigHash?: string;
+
+  @Column({ type: "integer", nullable: true })
+  @Index()
+  extraTestCaseId?: number;
 
   @Column({ type: "json", nullable: true, select: false })
   snapshot: HackSnapshot;

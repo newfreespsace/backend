@@ -44,6 +44,9 @@ export class SubmissionEntity {
   @Column({ type: "varchar", length: 36, nullable: true })
   judgeResultRevision: string;
 
+  @Column({ type: "varchar", length: 36, nullable: true })
+  extraTestsRevision?: string;
+
   // By default it equals to the problem's isPublic
   @Column({ type: "boolean" })
   @Index()

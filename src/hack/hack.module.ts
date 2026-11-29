@@ -10,10 +10,11 @@ import { SubmissionModule } from "@/submission/submission.module";
 
 import { HackController } from "./hack.controller";
 import { HackService } from "./hack.service";
+import { ExtraTestService } from "./extra-test.service";
 
 @Module({
   imports: [CodeLanguageModule, ContestModule, FileModule, JudgeModule, ProblemModule, RedisModule, SubmissionModule],
   controllers: [HackController],
-  providers: [HackService]
+  providers: [HackService, ExtraTestService]
 })
 export class HackModule {}

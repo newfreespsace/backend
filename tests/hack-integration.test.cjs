@@ -11,7 +11,7 @@ const configPath = process.env.NSOJ_HACK_TEST_CONFIG;
 test("Hack writes keep inputs, solutions and review notes out of request reports", () => {
   const { redactRequestBody } = require("../dist/common/redact-request-body");
   const body = { input: "fixture", reference: { code: "fixture" }, reason: "fixture" };
-  for (const route of ["create", "saveProfile", "revoke"]) {
+  for (const route of ["create", "saveProfile", "revoke", "removeExtraTest"]) {
     assert.equal(redactRequestBody(body, "/api/hack/" + route), "[REDACTED]");
   }
   assert.deepEqual(redactRequestBody({ id: 5 }, "/api/hack/history"), { id: 5 });
@@ -333,7 +333,7 @@ test(
       socket = io(endpoint + "/judge", {
         path: "/api/socket",
         transports: ["websocket"],
-        query: { key },
+        query: { key, extraTests: "1" },
         parser,
         reconnection: false
       });
@@ -341,6 +341,7 @@ test(
         socket.once("ready", (_name, _config, capabilities) => {
           try {
             assert.equal(capabilities.hack, 1);
+            assert.equal(capabilities.extraTests, 1);
             resolve();
           } catch (error) {
             reject(error);
@@ -591,6 +592,236 @@ test(
       assert.equal((await post("hack/revoke", { id: early.id, reason: "Fixture verification" }, managerToken))[0], 201);
       await waitFor(async () => (await board(sealing.id, "combined")).rows[0]?.score === 1);
       assert.deepEqual((await board(sealing.id)).rows, finalized.rows);
+
+      const extraProblem = await problems.save(
+        problems.create({
+          ownerId: manager.id,
+          type: "Traditional",
+          isPublic: true,
+          locales: ["zh_CN"],
+          submissionCount: 3,
+          acceptedSubmissionCount: 3
+        })
+      );
+      await db.getRepository(LocalizedContentEntity).save({
+        objectId: extraProblem.id,
+        type: "ProblemTitle",
+        locale: "zh_CN",
+        data: "Extra Tests fixture"
+      });
+      await db.getRepository(ProblemJudgeInfoEntity).save({
+        problemId: extraProblem.id,
+        submittable: true,
+        judgeInfo: { checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 128, subtasks: [] }
+      });
+      const extraScope = { problemId: extraProblem.id, contestId: null, contestProblemIndex: null };
+      const historical = [];
+      for (const suffix of ["x", "y", "z"]) {
+        historical.push(await newSubmission(await givenUser(suffix, false, 1), null, extraScope));
+      }
+      const [source, oldBad, oldGood] = historical;
+      const excluded = await newSubmission(author, "post_contest", {
+        problemId: extraProblem.id,
+        contestId: contest.id,
+        contestProblemIndex: 1
+      });
+      const profile = {
+        problemId: extraProblem.id,
+        enabled: true,
+        extraTestsEnabled: true,
+        inputLimit: 1048576,
+        validator: program,
+        reference: program
+      };
+      assert.equal((await post("hack/saveProfile", profile, managerToken))[0], 201);
+      assert.equal((await post("hack/extraTests", { problemId: extraProblem.id }, authorToken))[0], 403);
+      const activeTests = async () => {
+        const [status, response] = await post("hack/extraTests", { problemId: extraProblem.id }, managerToken);
+        assert.equal(status, 201);
+        return response;
+      };
+      const check = async (submission, status, score) => {
+        const result = await submissionRepo.findOneByOrFail({ id: submission.id });
+        assert.deepEqual([result.status, result.score], [status, score]);
+      };
+      const submittedHack = await startHack(source);
+      const extraHack = await rpc("claimHack", 1);
+      await finishHack(extraHack);
+      await finishHack(extraHack);
+      const { tests } = await activeTests();
+      assert.deepEqual(tests, [{ id: tests[0]?.id, sourceHackId: submittedHack.id, active: true }]);
+      const [published] = tests;
+      assert.equal(await rpc("getExtraTest", { id: published.id, taskId: extraHack.taskId }), false);
+      await check(source, "PartiallyCorrect", 97);
+      await check(oldBad, "Accepted", 100);
+      await check(oldGood, "Accepted", 100);
+      const sourceDetails = (await post("submission/getSubmissionDetail", detailQuery(source.id), managerToken))[1];
+      assert.ok(sourceDetails.progressSubscriptionKey);
+      assert.equal(sourceDetails.progress.extraTests.verdict, "WrongAnswer");
+      assert.equal(sourceDetails.progress.extraTests.input, undefined);
+
+      const nextExtraTask = () => waitFor(() => rpc("claimExtraTests", 1));
+      const finishExtra = (task, fails = false, error = false) =>
+        rpc("finishExtraTests", {
+          taskMeta: { taskId: task.taskId, type: task.type },
+          progress: error
+            ? { progressType: "Finished", status: "SystemError" }
+            : {
+                progressType: "Finished",
+                status: fails ? "PartiallyCorrect" : "Accepted",
+                score: fails ? 97 : 100,
+                extraTests: {
+                  version: task.extraInfo.extraTests.version,
+                  baseRevision: task.extraInfo.extraTests.baseRevision,
+                  ordinaryStatus: "Accepted",
+                  ordinaryScore: 100,
+                  ...(fails ? { failedCaseId: published.id, verdict: "WrongAnswer" } : {})
+                }
+              }
+        });
+      const unknownSource = await nextExtraTask();
+      assert.equal(unknownSource.extraInfo.extraTests.replayBase, false);
+      assert.deepEqual(unknownSource.extraInfo.extraTests.caseIds, [published.id]);
+      assert.equal(await rpc("getExtraTest", { id: published.id + 1, taskId: unknownSource.taskId }), false);
+      const extraData = await rpc("getExtraTest", { id: published.id, taskId: unknownSource.taskId });
+      assert.equal(Buffer.from(extraData.input).toString(), "16\n");
+      assert.equal(Buffer.from(extraData.output).toString(), "16\n");
+      assert.equal(await rpc("heartbeatExtraTests", unknownSource.taskId), true);
+      assert.equal(await finishExtra(unknownSource, true), true);
+      const mayFail = await nextExtraTask();
+      assert.equal(await finishExtra(mayFail, false, true), true);
+      await check(oldBad, "Accepted", 100);
+      const retry = await nextExtraTask();
+      assert.notEqual(retry.taskId, mayFail.taskId);
+      assert.equal(await finishExtra(mayFail, true), false);
+      assert.equal(await finishExtra(retry, true), true);
+      assert.equal(await finishExtra(await nextExtraTask()), true);
+      await check(oldBad, "PartiallyCorrect", 97);
+      await check(oldGood, "Accepted", 100);
+      await check(excluded, "Accepted", 100);
+
+      const consume = () =>
+        new Promise(resolve => {
+          socket.once("task", (_thread, work, ack) => {
+            ack();
+            resolve(work);
+          });
+          socket.emit("consumeTask", 0);
+        });
+      const ordinaryExtraTask = consume();
+      const [submitStatus, submitted] = await post(
+        "submission/submit",
+        { problemId: extraProblem.id, content: program },
+        managerToken
+      );
+      assert.equal(submitStatus, 201, JSON.stringify(submitted));
+      assert.ok(submitted.submissionId, JSON.stringify(submitted));
+      const newExtraTask = await ordinaryExtraTask;
+      const newPlan = newExtraTask.extraInfo.extraTests;
+      assert.deepEqual(newPlan.caseIds, [published.id]);
+      const otherTask = { taskId: "ordinary", type: "Submission", priority: 2, extraInfo: {} };
+      const mixedQueue = [newExtraTask, otherTask];
+      const rerouted = [];
+      const legacyClient = {
+        id: "legacy-judge",
+        handshake: { query: {} },
+        emit: (event, thread, work) => assert.deepEqual([event, thread, work], ["task", 0, otherTask])
+      };
+      await JudgeGateway.prototype.onConsumeTask.call(
+        {
+          mapSessionIdToJudgeClient: new Map([[legacyClient.id, { pendingTasks: new Set() }]]),
+          mapTaskIdToSocket: new Map(),
+          checkConnection: async () => true,
+          judgeQueueService: {
+            consumeTask: async supported => {
+              assert.equal(supported, false);
+              return mixedQueue.shift();
+            },
+            pushTask: async (...args) => rerouted.push(args)
+          }
+        },
+        legacyClient,
+        0
+      );
+      assert.deepEqual(rerouted, [[newExtraTask.taskId, newExtraTask.type, newExtraTask.priority, true, true]]);
+      socket.emit("progress", {
+        taskMeta: { taskId: newExtraTask.taskId, type: newExtraTask.type },
+        progress: {
+          progressType: "Finished",
+          status: "PartiallyCorrect",
+          score: 97,
+          totalOccupiedTime: 1,
+          extraTests: {
+            version: newPlan.version,
+            baseRevision: newPlan.baseRevision,
+            ordinaryStatus: "Accepted",
+            ordinaryScore: 100,
+            failedCaseId: published.id,
+            verdict: "WrongAnswer"
+          }
+        }
+      });
+      const newest = await waitFor(async () => {
+        const latest = await submissionRepo.findOneBy({ id: submitted.submissionId });
+        return latest?.score === 97 && latest;
+      });
+      const inFlight = consume();
+      const [, inFlightSubmission] = await post(
+        "submission/submit",
+        { problemId: extraProblem.id, content: program },
+        managerToken
+      );
+      const previous = await inFlight;
+      assert.deepEqual(previous.extraInfo.extraTests.caseIds, [published.id]);
+      assert.equal(
+        (
+          await post(
+            "hack/removeExtraTest",
+            { problemId: extraProblem.id, id: published.id, reason: "fixture" },
+            authorToken
+          )
+        )[0],
+        403
+      );
+      assert.equal(
+        (
+          await post(
+            "hack/removeExtraTest",
+            { problemId: extraProblem.id, id: published.id, reason: "fixture" },
+            managerToken
+          )
+        )[0],
+        201
+      );
+      const rescheduled = consume();
+      socket.emit("progress", {
+        taskMeta: { taskId: previous.taskId, type: previous.type },
+        progress: {
+          progressType: "Finished",
+          status: "SystemError",
+          extraTestsVersion: previous.extraInfo.extraTests.version
+        }
+      });
+      const replacement = await rescheduled;
+      assert.notEqual(replacement.taskId, previous.taskId);
+      assert.equal(replacement.extraInfo.extraTests, undefined);
+      socket.emit("progress", {
+        taskMeta: { taskId: replacement.taskId, type: replacement.type },
+        progress: { progressType: "Finished", status: "Accepted", score: 100, totalOccupiedTime: 1 }
+      });
+      await waitFor(
+        async () => (await submissionRepo.findOneBy({ id: inFlightSubmission.submissionId }))?.score === 100
+      );
+      await check(oldBad, "PartiallyCorrect", 97);
+      for (const restored of [source, oldBad, newest]) {
+        const restoration = await nextExtraTask();
+        assert.deepEqual(restoration.extraInfo.extraTests.caseIds, []);
+        assert.equal(restoration.extraInfo.extraTests.replayBase, true);
+        assert.equal(await finishExtra(restoration), true);
+        await check(restored, "Accepted", 100);
+      }
+      assert.deepEqual((await activeTests()).tests, []);
+      assert.ok((await post("hack/history", { id: source.id }, managerToken))[1][0].revokedAt);
     } finally {
       try {
         if (socket?.connected) {

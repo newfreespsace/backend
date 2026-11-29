@@ -111,6 +111,10 @@ class ProfileDto {
   @IsBoolean()
   enabled: boolean;
 
+  @IsOptional()
+  @IsBoolean()
+  extraTestsEnabled?: boolean;
+
   @IsInt()
   @Min(1)
   @Max(HACK_INPUT_MAX)
@@ -125,6 +129,23 @@ class ProfileDto {
   @ValidateNested()
   @Type(() => ProgramDto)
   reference: ProgramDto;
+}
+
+class ExtraTestsDto {
+  @IsInt()
+  @Min(1)
+  problemId: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  before?: number;
+}
+
+class RemoveExtraTestDto extends RevokeDto {
+  @IsInt()
+  @Min(1)
+  problemId: number;
 }
 
 @ApiTags("Hack")
@@ -181,5 +202,15 @@ export class HackController {
   @Post("saveProfile")
   async saveProfile(@CurrentUser() user: UserEntity, @Body() request: ProfileDto) {
     return await this.hack.saveProfile(user, request);
+  }
+
+  @Post("extraTests")
+  async extraTests(@CurrentUser() user: UserEntity, @Body() request: ExtraTestsDto) {
+    return await this.hack.listExtraTests(user, request.problemId, request.before);
+  }
+
+  @Post("removeExtraTest")
+  async removeExtraTest(@CurrentUser() user: UserEntity, @Body() request: RemoveExtraTestDto) {
+    return await this.hack.removeExtraTest(user, request.problemId, request.id, request.reason);
   }
 }

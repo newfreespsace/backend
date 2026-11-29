@@ -29,6 +29,7 @@ export interface SubmissionProgressSubscription {
   submissionIds: number[];
   hideResultSubmissionIds?: number[];
   hideTestcaseDetailsSubmissionIds?: number[];
+  watchChanges?: boolean;
 }
 
 interface SubmissionProgressMessage {
@@ -74,7 +75,7 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
 
   private clientHiddenTestcaseDetailsSubmissionIds: Map<string, Set<number>> = new Map();
 
-  private clients = new Map<string, { socket: Socket; viewerId: number }>();
+  private clients = new Map<string, { socket: Socket; viewerId: number; watchChanges?: boolean }>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -296,7 +297,11 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
     this.metricTotalClientConnected.inc();
 
     this.clientJoinedRooms.set(client.id, new Set());
-    this.clients.set(client.id, { socket: client, viewerId: subscription.viewerId });
+    this.clients.set(client.id, {
+      socket: client,
+      viewerId: subscription.viewerId,
+      watchChanges: subscription.watchChanges
+    });
     this.clientLastMessages.set(client.id, new Map());
     this.clientHiddenResultSubmissionIds.set(client.id, new Set(subscription.hideResultSubmissionIds || []));
     this.clientHiddenTestcaseDetailsSubmissionIds.set(
@@ -355,7 +360,7 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
           default:
         }
 
-        this.leaveRoom(client, this.getRoom(subscription.type, submissionId));
+        if (!subscription.watchChanges) this.leaveRoom(client, this.getRoom(subscription.type, submissionId));
       })
     );
   }
@@ -412,7 +417,14 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
 
     if (isFinished) {
       this.clearRoom(this.getRoom(SubmissionProgressSubscriptionType.Meta, submissionId));
-      this.clearRoom(this.getRoom(SubmissionProgressSubscriptionType.Detail, submissionId));
+      const detailRoom = this.getRoom(SubmissionProgressSubscriptionType.Detail, submissionId);
+      if (isDeleted) this.clearRoom(detailRoom);
+      else {
+        for (const id of this.rooms.get(detailRoom) ?? []) {
+          const client = this.clients.get(id);
+          if (client && !client.watchChanges) this.leaveRoom(client.socket, detailRoom);
+        }
+      }
     }
   }
 }

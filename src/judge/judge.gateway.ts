@@ -31,6 +31,7 @@ import { JudgeClientSystemInfo } from "./judge-client-system-info.interface";
 interface JudgeClientState {
   judgeClient: JudgeClientEntity;
   pendingTasks: Set<JudgeTask<JudgeTaskExtraInfo>>;
+  extraTestBatchTask?: JudgeTask<JudgeTaskExtraInfo>;
 }
 
 interface SubmissionProgressMessage {
@@ -144,7 +145,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
 
     // Now we are ready for consuming task
-    client.emit("ready", judgeClient.name, this.configService.config.judge, { hack: 1 });
+    client.emit("ready", judgeClient.name, this.configService.config.judge, { hack: 1, extraTests: 1 });
 
     const message = `Judge client ${client.id} (${judgeClient.name}) connected from ${proxyAddr(
       client.request,
@@ -188,7 +189,13 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
       await Promise.all(
         Array.from(state.pendingTasks.values()).map(async task => {
           this.mapTaskIdToSocket.delete(task.taskId);
-          await this.judgeQueueService.pushTask(task.taskId, task.type, task.priority, true);
+          await this.judgeQueueService.pushTask(
+            task.taskId,
+            task.type,
+            task.priority,
+            true,
+            !!task.extraInfo.extraTests
+          );
         })
       );
     }
@@ -254,15 +261,22 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
 
     /* eslint-disable no-await-in-loop */
+    const supportsExtraTests = client.handshake.query.extraTests === "1";
     while (await this.checkConnection(client)) {
-      const task = await this.judgeQueueService.consumeTask();
+      const task = await this.judgeQueueService.consumeTask(supportsExtraTests);
       if (!task) continue;
+
+      if (task.extraInfo.extraTests && !supportsExtraTests) {
+        await this.judgeQueueService.pushTask(task.taskId, task.type, task.priority, true, true);
+        continue;
+      }
 
       if (!(await this.checkConnection(client))) {
         logger.verbose(
           `Consumed task for client ${client.id} (${state.judgeClient.name}), but connection became invalid, repushing task back to queue`
         );
-        await this.judgeQueueService.pushTask(task.taskId, task.type, task.priority, true);
+        await this.judgeQueueService.pushTask(task.taskId, task.type, task.priority, true, !!task.extraInfo.extraTests);
+        return;
       }
 
       state.pendingTasks.add(task);
@@ -317,5 +331,51 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ): Promise<boolean> {
     if (typeof result?.taskId !== "string" || !(await this.checkConnection(client))) return false;
     return (await this.judgeQueueService.hackDispatcher?.finish(client.id, result.taskId, result.report)) ?? false;
+  }
+
+  @SubscribeMessage("getExtraTest")
+  async getExtraTest(@ConnectedSocket() client: Socket, @MessageBody() request: { taskId: string; id: number }) {
+    if (
+      typeof request?.taskId !== "string" ||
+      !Number.isSafeInteger(request.id) ||
+      !(await this.checkConnection(client))
+    )
+      return false;
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (!state) return false;
+    const allows = (task: JudgeTask<JudgeTaskExtraInfo>) =>
+      task?.taskId === request.taskId && task.extraInfo.extraTests?.caseIds.includes(request.id);
+    if (!allows(state.extraTestBatchTask) && !Array.from(state.pendingTasks).some(allows)) return false;
+    return (await this.judgeQueueService.extraTestDispatcher?.getCase(request.id)) ?? false;
+  }
+
+  @SubscribeMessage("claimExtraTests")
+  async claimExtraTests(@ConnectedSocket() client: Socket, @MessageBody() version: number) {
+    if (version !== 1 || !(await this.checkConnection(client))) return false;
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (!state) return false;
+    const task = await this.judgeQueueService.extraTestDispatcher?.claim(client.id);
+    if (task) state.extraTestBatchTask = task;
+    return task ?? false;
+  }
+
+  @SubscribeMessage("heartbeatExtraTests")
+  async heartbeatExtraTests(@ConnectedSocket() client: Socket, @MessageBody() taskId: string) {
+    if (typeof taskId !== "string" || !(await this.checkConnection(client))) return false;
+    const alive = await this.judgeQueueService.extraTestDispatcher?.heartbeat(client.id, taskId);
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (!alive && state?.extraTestBatchTask?.taskId === taskId) state.extraTestBatchTask = undefined;
+    return alive ?? false;
+  }
+
+  @SubscribeMessage("finishExtraTests")
+  async finishExtraTests(@ConnectedSocket() client: Socket, @MessageBody() result: SubmissionProgressMessage) {
+    if (typeof result?.taskMeta?.taskId !== "string" || !(await this.checkConnection(client))) return false;
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (state?.extraTestBatchTask?.taskId === result.taskMeta.taskId) state.extraTestBatchTask = undefined;
+    return (
+      (await this.judgeQueueService.extraTestDispatcher?.finish(client.id, result.taskMeta.taskId, result.progress)) ??
+      false
+    );
   }
 }

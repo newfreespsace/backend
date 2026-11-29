@@ -50,6 +50,7 @@ import { GroupService } from "@/group/group.service";
 import { MetricsService } from "@/metrics/metrics.service";
 import { ProblemReviewService } from "@/problem-review/problem-review.service";
 import { HackAttemptEntity, HackState } from "@/hack/hack.entity";
+import { extraTestLock, isExtraTestSubmission } from "@/hack/extra-test.types";
 
 import { SubmissionProgress, SubmissionProgressType } from "./submission-progress.interface";
 import { SubmissionContent } from "./submission-content.interface";
@@ -72,7 +73,7 @@ export enum SubmissionPermissionType {
   Delete = "Delete"
 }
 
-interface SubmissionTaskExtraInfo extends JudgeTaskExtraInfo {
+export interface SubmissionTaskExtraInfo extends JudgeTaskExtraInfo {
   problemType: ProblemType;
   judgeInfo: ProblemJudgeInfo;
   samples?: ProblemSampleData;
@@ -1133,6 +1134,7 @@ export class SubmissionService
     submission.judgeResultRevision = uuid();
     submission.status = result.status;
     submission.score = result.score;
+    submission.extraTestsRevision = result.extraTests?.version ?? null;
     if (updateResources) {
       const problem = await manager.findOneByOrFail(ProblemEntity, { id: submission.problemId });
       const resource = this.problemTypeFactoryService
@@ -1160,6 +1162,11 @@ export class SubmissionService
     });
   }
 
+  async watchesExtraTests(problem: ProblemEntity, submission: SubmissionEntity) {
+    if (!isExtraTestSubmission(problem, submission)) return false;
+    return (await this.judgeQueueService.extraTestDispatcher?.watchesSubmission(problem, submission)) ?? false;
+  }
+
   /**
    * This function updates related info, the problem must be locked for Read first, then the submission must be locked.
    */
@@ -1177,7 +1184,12 @@ export class SubmissionService
       submission.taskId = null;
       submission.judgeResultRevision = uuid();
       const challenge = await this.connection.getRepository(HackAttemptEntity).findOne({
-        where: { targetSubmissionId: submission.id, state: HackState.Succeeded, revokedAt: IsNull() },
+        where: {
+          targetSubmissionId: submission.id,
+          state: HackState.Succeeded,
+          revokedAt: IsNull(),
+          extraTestCaseId: IsNull()
+        },
         select: ["id", "verdict", "regularResult", "effectiveScore"],
         order: { id: "DESC" }
       });
@@ -1215,9 +1227,12 @@ export class SubmissionService
 
       submission.status = progress.status;
       submission.score = progress.score;
+      submission.extraTestsRevision = progress.extraTests?.version ?? null;
       submission.totalOccupiedTime = progress.totalOccupiedTime;
 
-      this.metricSubmissionJudgeTime.observe(submission.totalOccupiedTime);
+      if (Number.isFinite(submission.totalOccupiedTime)) {
+        this.metricSubmissionJudgeTime.observe(submission.totalOccupiedTime);
+      }
 
       const timeAndMemory = this.problemTypeFactoryService
         .type(problem.type)
@@ -1285,12 +1300,66 @@ export class SubmissionService
 
       // First update database, then report progress
       if (finished) {
-        if (!(await this.onSubmissionFinished(submission, problem, progress))) return true;
+        const extraTests = this.judgeQueueService.extraTestDispatcher;
+        const extraTestsVersion = progress.extraTests?.version ?? progress.extraTestsVersion;
+        if (
+          extraTests &&
+          isExtraTestSubmission(problem, submission) &&
+          (progress.status === SubmissionStatus.Accepted || extraTestsVersion)
+        ) {
+          const saved = await this.lockService.lock(extraTestLock(problem.id), async () => {
+            const version = await extraTests.currentVersion(problem.id);
+            if (extraTestsVersion === version) return await this.onSubmissionFinished(submission, problem, progress);
+            await this.judgeSubmission(submission);
+            return false;
+          });
+          if (!saved) return true;
+        } else if (!(await this.onSubmissionFinished(submission, problem, progress))) {
+          return true;
+        }
       }
 
       await this.submissionProgressService.emitSubmissionEvent(submission.id, SubmissionEventType.Progress, progress);
       return true;
     });
+  }
+
+  async getOrdinaryJudgeData(problem: ProblemEntity) {
+    const [judgeInfo] = await this.problemService.getProblemPreprocessedJudgeInfo(problem);
+    const testData = await this.problemService.getProblemFiles(problem, ProblemFileType.TestData);
+    return {
+      problemType: problem.type,
+      judgeInfo,
+      samples:
+        judgeInfo && "runSamples" in judgeInfo && judgeInfo.runSamples
+          ? (await this.problemService.getProblemSamples(problem)).slice(
+              0,
+              this.configService.config.resourceLimit.problemSamplesToRun
+            )
+          : null,
+      testData: Object.fromEntries(testData.map(problemFile => [problemFile.filename, problemFile.uuid]))
+    };
+  }
+
+  async buildSubmissionTaskInfo(
+    problem: ProblemEntity,
+    submissionDetail: SubmissionDetailEntity
+  ): Promise<SubmissionTaskExtraInfo> {
+    return {
+      ...(await this.getOrdinaryJudgeData(problem)),
+      submissionContent: submissionDetail.content,
+      file: this.problemTypeFactoryService.type(problem.type).shouldUploadAnswerFile()
+        ? {
+            uuid: submissionDetail.fileUuid,
+            url: await this.fileService.signDownloadLink({
+              uuid: submissionDetail.fileUuid,
+              downloadFilename: null,
+              noExpire: true,
+              signFor: MinioSignFor.Judge
+            })
+          }
+        : null
+    };
   }
 
   async getTaskToBeSentToJudgeByTaskId(taskId: string, priotity: number): Promise<JudgeTask<SubmissionTaskExtraInfo>> {
@@ -1300,45 +1369,18 @@ export class SubmissionService
 
       const submissionDetail = await this.getSubmissionDetail(submission);
 
-      const problem = await this.problemService.findProblemById(submission.problemId);
-      const [preprocessedJudgeInfo] = await this.problemService.getProblemPreprocessedJudgeInfo(problem);
-      const testData = await this.problemService.getProblemFiles(problem, ProblemFileType.TestData);
-
-      const problemTypeService = this.problemTypeFactoryService.type(problem.type);
-
-      return new JudgeTask<SubmissionTaskExtraInfo>(
-        submission.taskId,
-        JudgeTaskType.Submission,
-        JudgeTaskPriorityType.High,
-        priotity,
-        {
-          problemType: problem.type,
-          judgeInfo: preprocessedJudgeInfo,
-          samples:
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            preprocessedJudgeInfo && (preprocessedJudgeInfo as any).runSamples
-              ? (await this.problemService.getProblemSamples(problem)).slice(
-                  0,
-                  this.configService.config.resourceLimit.problemSamplesToRun
-                )
-              : null,
-          testData: Object.fromEntries(testData.map(problemFile => [problemFile.filename, problemFile.uuid])),
-          submissionContent: submissionDetail.content,
-          file: problemTypeService.shouldUploadAnswerFile()
-            ? {
-                uuid: submissionDetail.fileUuid,
-                url: problemTypeService.shouldUploadAnswerFile()
-                  ? await this.fileService.signDownloadLink({
-                      uuid: submissionDetail.fileUuid,
-                      downloadFilename: null,
-                      noExpire: true,
-                      signFor: MinioSignFor.Judge
-                    })
-                  : null
-              }
-            : null
-        }
-      );
+      return await this.problemService.lockProblemById(submission.problemId, "Read", async problem => {
+        if (!problem) return null;
+        const info = await this.buildSubmissionTaskInfo(problem, submissionDetail);
+        info.extraTests = await this.judgeQueueService.extraTestDispatcher?.forSubmission(problem, submission, info);
+        return new JudgeTask<SubmissionTaskExtraInfo>(
+          submission.taskId,
+          JudgeTaskType.Submission,
+          JudgeTaskPriorityType.High,
+          priotity,
+          info
+        );
+      });
     } catch (e) {
       logger.error(`Error in getTaskById("${taskId}"): ${e}`);
       return null;

@@ -36,6 +36,8 @@ import { SubmissionPermissionType, SubmissionService } from "@/submission/submis
 import { UserEntity } from "@/user/user.entity";
 
 import { HackAttemptEntity, HackState, ProblemHackProfileEntity } from "./hack.entity";
+import { ExtraTestService } from "./extra-test.service";
+import { extraTestLock, isExtraTestSubmission } from "./extra-test.types";
 import {
   HACK_DAILY_LIMIT,
   HACK_INPUT_DEFAULT,
@@ -89,7 +91,8 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     private readonly locks: LockService,
     private readonly queue: JudgeQueueService,
     private readonly quota: TestdataQuotaService,
-    private readonly config: ConfigService
+    private readonly config: ConfigService,
+    private readonly extraTests: ExtraTestService
   ) {}
 
   private get attempts() {
@@ -175,7 +178,12 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       throw new ForbiddenException();
     }
     return (
-      (await this.profiles.findOneBy({ problemId })) ?? { problemId, enabled: false, inputLimit: HACK_INPUT_DEFAULT }
+      (await this.profiles.findOneBy({ problemId })) ?? {
+        problemId,
+        enabled: false,
+        extraTestsEnabled: false,
+        inputLimit: HACK_INPUT_DEFAULT
+      }
     );
   }
 
@@ -188,7 +196,37 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         throw new BadRequestException("HACK_PROGRAM_OPTIONS_INVALID");
       }
     }
-    await this.profiles.save({ ...update, validator: update.validator ?? null, reference: update.reference ?? null });
+    await this.problems.lockProblemById(update.problemId, "Read", problem => {
+      if (!problem) throw new NotFoundException();
+      return this.locks.lock(extraTestLock(update.problemId), () =>
+        this.db.transaction(async manager => {
+          const profile = await manager.findOneBy(ProblemHackProfileEntity, { problemId: update.problemId });
+          await manager.save(ProblemHackProfileEntity, {
+            ...update,
+            extraTestsEnabled: update.extraTestsEnabled ?? profile?.extraTestsEnabled ?? false,
+            validator: update.validator ?? null,
+            reference: update.reference ?? null
+          });
+          await this.extraTests.syncProfile(manager, update.problemId);
+        })
+      );
+    });
+    return { success: true };
+  }
+
+  async listExtraTests(user: UserEntity, problemId: number, before?: number) {
+    await this.getProfile(user, problemId);
+    return await this.extraTests.list(problemId, before);
+  }
+
+  async removeExtraTest(user: UserEntity, problemId: number, id: number, reason: string) {
+    await this.getProfile(user, problemId);
+    await this.problems.lockProblemById(problemId, "Read", problem => {
+      if (!problem) throw new NotFoundException();
+      return this.locks.lock(extraTestLock(problemId), () =>
+        this.db.transaction(manager => this.extraTests.remove(manager, problemId, id, user.id, reason))
+      );
+    });
     return { success: true };
   }
 
@@ -313,6 +351,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         if (input.toString("utf8") !== text || input.length > profile.inputLimit)
           throw new BadRequestException("HACK_INPUT_INVALID");
         const snapshot = await this.snapshot(problem, profile, target.codeLanguage);
+        const extraTestsConfigHash = await this.extraTests.sourceConfig(problem, target, profile);
         const quotaDay = localDateKey();
         const unique = {
           ...base,
@@ -346,6 +385,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
               targetUserId: target.submitterId,
               snapshot,
               input,
+              extraTestsConfigHash,
               quotaDay,
               state: HackState.Queued,
               createdAt: new Date()
@@ -468,65 +508,88 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     }
     return await this.submissions.lockSubmission(target, true, async (current, problem) => {
       if (!current || !problem) return false;
-      return await this.lockAcceptedCount(current, () =>
-        this.db.transaction(async manager => {
-          const row = await this.loadTaskRow(manager)
-            .where("hack.taskId = :taskId AND hack.worker = :worker", { taskId, worker })
-            .setLock("pessimistic_write")
-            .getOne();
-          if (!row) return false;
-          if (row.state !== HackState.Running) return true;
-          if (+row.leaseUntil <= Date.now() !== expired) return false;
-          const contest = current.contestId && (await manager.findOneBy(ContestEntity, { id: current.contestId }));
-          if (!this.matches(row, current)) {
-            row.state = HackState.Obsolete;
-          } else if (
-            contest &&
-            !contest.officialRanklist &&
-            isOfficialContestSubmission(current) &&
-            row.createdAt >= this.contests.getOfficialRanklistReviewEnd(contest)
-          ) {
-            // A task leased before this rule was deployed may still report after the cutoff.
-            row.state = HackState.Queued;
-            row.taskId = null;
-            row.worker = null;
-            row.leaseUntil = null;
-            row.runs--;
-            await manager.save(row);
-            return true;
-          } else if (report.outcome === "JudgeError" && row.runs < MAX_RUNS) {
-            row.state = HackState.Queued;
-            row.taskId = null;
-            row.worker = null;
-            row.leaseUntil = null;
-            await manager.save(row);
-            return true;
-          } else if (row.replay) {
-            await this.completeReplay(manager, row, current, report, contest ? contest.type : undefined);
-          } else {
-            row.state = HackState[report.outcome];
-            row.verdict = report.verdict ?? null;
-            row.output = report.output ?? null;
-            if (row.state === HackState.Succeeded) {
-              const detail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: current.id });
-              row.regularResult = detail.result;
-              row.effectiveScore = scoreAfterHack(current.score, contest ? contest.type : undefined);
-              await this.submissions.storeHackResult(manager, current, {
-                ...detail.result,
-                progressType: SubmissionProgressType.Finished,
-                status: row.verdict,
-                score: row.effectiveScore
-              });
-              row.needsRefresh = true;
-              row.refreshRevision = current.judgeResultRevision;
+      const finish = () =>
+        this.lockAcceptedCount(current, () =>
+          this.db.transaction(async manager => {
+            const row = await this.loadTaskRow(manager)
+              .where("hack.taskId = :taskId AND hack.worker = :worker", { taskId, worker })
+              .setLock("pessimistic_write")
+              .getOne();
+            if (!row) return false;
+            if (row.state !== HackState.Running) return true;
+            if (+row.leaseUntil <= Date.now() !== expired) return false;
+            const contest = current.contestId && (await manager.findOneBy(ContestEntity, { id: current.contestId }));
+            if (!this.matches(row, current)) {
+              row.state = HackState.Obsolete;
+            } else if (
+              contest &&
+              !contest.officialRanklist &&
+              isOfficialContestSubmission(current) &&
+              row.createdAt >= this.contests.getOfficialRanklistReviewEnd(contest)
+            ) {
+              // A task leased before this rule was deployed may still report after the cutoff.
+              row.state = HackState.Queued;
+              row.taskId = null;
+              row.worker = null;
+              row.leaseUntil = null;
+              row.runs--;
+              await manager.save(row);
+              return true;
+            } else if (report.outcome === "JudgeError" && row.runs < MAX_RUNS) {
+              row.state = HackState.Queued;
+              row.taskId = null;
+              row.worker = null;
+              row.leaseUntil = null;
+              await manager.save(row);
+              return true;
+            } else if (row.replay) {
+              await this.completeReplay(manager, row, current, report, contest ? contest.type : undefined);
+            } else {
+              row.state = HackState[report.outcome];
+              row.verdict = report.verdict ?? null;
+              row.output = report.output ?? null;
+              if (row.state === HackState.Succeeded) {
+                const detail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: current.id });
+                row.regularResult = detail.result;
+                const extra = await this.extraTests.promote(manager, problem, current, row);
+                const baseRevision = detail.result.extraTests?.baseRevision;
+                row.effectiveScore = extra ? 97 : scoreAfterHack(current.score, contest ? contest.type : undefined);
+                await this.submissions.storeHackResult(manager, current, {
+                  ...detail.result,
+                  progressType: SubmissionProgressType.Finished,
+                  status: extra ? SubmissionStatus.PartiallyCorrect : row.verdict,
+                  score: row.effectiveScore,
+                  extraTests: extra
+                    ? {
+                        version: extra.version,
+                        baseRevision: extra.baseRevision === baseRevision ? baseRevision : undefined,
+                        ordinaryStatus: SubmissionStatus.Accepted,
+                        ordinaryScore: 100,
+                        failedCaseId: extra.id,
+                        verdict: row.verdict
+                      }
+                    : detail.result.extraTests
+                });
+                if (extra && extra.baseRevision !== baseRevision) {
+                  // The batch also checks the original target when its ordinary configuration is unknown.
+                  current.extraTestsRevision = detail.result.extraTests?.version ?? "legacy";
+                  await manager.update(SubmissionEntity, current.id, {
+                    extraTestsRevision: current.extraTestsRevision
+                  });
+                }
+                row.needsRefresh = true;
+                row.refreshRevision = current.judgeResultRevision;
+              }
             }
-          }
-          row.finishedAt = new Date();
-          if (row.state === HackState.JudgeError) row.charged = false;
-          await manager.save(row);
-          return true;
-        })
-      );
+            row.finishedAt = new Date();
+            if (row.state === HackState.JudgeError) row.charged = false;
+            await manager.save(row);
+            return true;
+          })
+        );
+      return isExtraTestSubmission(problem, current)
+        ? await this.locks.lock(extraTestLock(problem.id), finish)
+        : await finish();
     });
   }
 
@@ -556,6 +619,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
             score: row.effectiveScore ?? 0
           };
     await this.submissions.storeHackResult(manager, target, result, !retainOld && report.outcome === "Failed");
+    if (!retainOld && report.outcome === "Failed") await this.extraTests.reconcileRestoredAccepted(manager, target);
     row.state = HackState.Succeeded;
     row.replay = false;
     row.recheckFailed = retainOld;
@@ -587,36 +651,46 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     const row = await this.loadTaskRow().where("hack.id = :id", { id }).getOne();
     const target = row && (await this.submissions.findSubmissionById(row.targetSubmissionId));
     if (!target) throw new NotFoundException();
+    if (row.extraTestCaseId) return await this.removeExtraTest(user, target.problemId, row.extraTestCaseId, reason);
     return await this.submissions.lockSubmission(target, true, async (current, problem) => {
       if (!current || !(await this.canManage(user, current, problem))) throw new ForbiddenException();
       if (current.taskId) throw new ConflictException("HACK_TARGET_PENDING");
-      return await this.lockAcceptedCount(current, () =>
-        this.db.transaction(async manager => {
-          const stored = await this.loadTaskRow(manager)
-            .where("hack.id = :id", { id })
-            .setLock("pessimistic_write")
-            .getOne();
-          if (stored.revokedAt) return { success: true };
-          if (stored.state !== HackState.Succeeded || stored.replay || !stored.regularResult) {
-            throw new ConflictException("HACK_NOT_SUCCESSFUL");
-          }
-          const newer = await manager.countBy(HackAttemptEntity, {
-            targetSubmissionId: current.id,
-            state: HackState.Succeeded,
-            revokedAt: IsNull(),
-            id: MoreThan(id)
-          });
-          if (newer) throw new ConflictException("HACK_NEWER_RESULT");
-          await this.submissions.storeHackResult(manager, current, stored.regularResult);
-          stored.revokedAt = new Date();
-          stored.revokedBy = user.id;
-          stored.revokeReason = reason;
-          stored.needsRefresh = true;
-          stored.refreshRevision = current.judgeResultRevision;
-          await manager.save(stored);
-          return { success: true };
-        })
-      );
+      const revoke = () =>
+        this.lockAcceptedCount(current, () =>
+          this.db.transaction(async manager => {
+            const stored = await this.loadTaskRow(manager)
+              .where("hack.id = :id", { id })
+              .setLock("pessimistic_write")
+              .getOne();
+            if (stored.revokedAt) return { success: true };
+            if (stored.extraTestCaseId) {
+              await this.extraTests.remove(manager, current.problemId, stored.extraTestCaseId, user.id, reason);
+              return { success: true };
+            }
+            if (stored.state !== HackState.Succeeded || stored.replay || !stored.regularResult) {
+              throw new ConflictException("HACK_NOT_SUCCESSFUL");
+            }
+            const newer = await manager.countBy(HackAttemptEntity, {
+              targetSubmissionId: current.id,
+              state: HackState.Succeeded,
+              revokedAt: IsNull(),
+              id: MoreThan(id)
+            });
+            if (newer) throw new ConflictException("HACK_NEWER_RESULT");
+            await this.submissions.storeHackResult(manager, current, stored.regularResult);
+            await this.extraTests.reconcileRestoredAccepted(manager, current);
+            stored.revokedAt = new Date();
+            stored.revokedBy = user.id;
+            stored.revokeReason = reason;
+            stored.needsRefresh = true;
+            stored.refreshRevision = current.judgeResultRevision;
+            await manager.save(stored);
+            return { success: true };
+          })
+        );
+      return isExtraTestSubmission(problem, current)
+        ? await this.locks.lock(extraTestLock(problem.id), revoke)
+        : await revoke();
     });
   }
 
@@ -726,6 +800,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
 
   private async cleanMaterials(now: Date) {
     const cutoff = new Date(+now - KEEP_MS);
+    await this.extraTests.cleanRemoved(cutoff);
     await this.attempts
       .createQueryBuilder()
       .update()
@@ -733,6 +808,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       .where("state = :succeeded AND revokedAt IS NULL AND targetSubmissionId NOT IN (SELECT id FROM submission)", {
         succeeded: HackState.Succeeded
       })
+      .andWhere("extraTestCaseId IS NULL")
       .execute();
     await this.attempts
       .createQueryBuilder()

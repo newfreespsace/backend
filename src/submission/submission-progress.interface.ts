@@ -1,4 +1,5 @@
 import { JudgeTaskProgress } from "@/judge/judge-task-progress.interface";
+import type { ExtraTestResult } from "@/hack/extra-test.types";
 
 import { SubmissionStatus } from "./submission-status.enum";
 import { SubmissionResultOmittableString } from "./submission-testcase-result-omittable-string.interface";
@@ -27,6 +28,8 @@ export interface SubmissionProgress<TestcaseResult extends SubmissionTestcaseRes
   status?: SubmissionStatus;
   score?: number;
   totalOccupiedTime?: number;
+  extraTests?: ExtraTestResult;
+  extraTestsVersion?: string;
 
   // Only attached to the short-lived finished progress event. It is deliberately
   // added after the judge result is saved, so it isn't persisted in submission_detail.result.
