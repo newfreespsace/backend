@@ -100,7 +100,7 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
     "syzoj_ng_submission_progress_total_message_delivered"
   );
 
-  // A signed viewer ID lets each event recheck current permissions, including loss of the last valid AC.
+  // A signed viewer ID lets each event recheck current permissions, including loss of the last ordinary pass.
   encodeSubscription(subscription: SubmissionProgressSubscription): string {
     return jwt.sign(subscription, this.secret, { expiresIn: "5m" });
   }

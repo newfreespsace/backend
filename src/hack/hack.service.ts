@@ -243,12 +243,16 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     return { success: true };
   }
 
+  private async canChallengeProblem(user: UserEntity, problemId: number) {
+    return user.isAdmin || (await this.submissions.getUserProblemAcceptedSubmissionCount(user.id, problemId)) > 0;
+  }
+
   async targets(user: UserEntity, problemId: number, contestId?: number, before?: number) {
     const problem = await this.problems.findProblemById(problemId);
     if (!(await this.checkContext(user, problem, contestId))) throw new ForbiddenException();
     const profile = await this.enabledProfile(problem);
     if (!profile) return { enabled: false, targets: [] };
-    if (!(await this.submissions.canViewOtherSubmissions(user, undefined, problemId))) {
+    if (!(await this.canChallengeProblem(user, problemId))) {
       return { enabled: true, inputLimit: profile.inputLimit, targets: [] };
     }
 
@@ -286,7 +290,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     }
     const problem = await this.problems.findProblemById(target.problemId);
     if (!(await this.isLocalTargetInContext(user, target, problem))) return null;
-    if (!(await this.submissions.canViewOtherSubmissions(user, undefined, problem.id))) return null;
+    if (!(await this.canChallengeProblem(user, problem.id))) return null;
     const profile = await this.enabledProfile(problem);
     return profile
       ? { id: target.id, language: target.codeLanguage, time: target.submitTime, inputLimit: profile.inputLimit }
@@ -407,7 +411,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     return await this.locks.lock(`HackUser_${user.id}`, () =>
       this.submissions.lockSubmission(initial, true, async (target, problem) => {
         if (!(await this.isLocalTargetInContext(user, target, problem))) throw new NotFoundException();
-        const canChallenge = await this.submissions.canViewOtherSubmissions(user, undefined, problem.id);
+        const canChallenge = await this.canChallengeProblem(user, problem.id);
         const base = { challengerId: user.id, targetSubmissionId: target.id, inputHash };
         if (!canChallenge || target.status !== SubmissionStatus.Accepted || target.taskId) {
           const existing = await this.attempts.findOne({ where: base, order: { id: "DESC" } });
@@ -828,7 +832,18 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       order: { id: "DESC" },
       take: 30
     });
-    return rows.map(row => this.metadata(row, user, manage, manage || target.submitterId === user.id));
+    if (!rows.length) return [];
+
+    const challengerIds = [...new Set(rows.map(row => row.challengerId))];
+    const users = await this.db.getRepository(UserEntity).find({
+      select: { id: true, username: true, nickname: true },
+      where: { id: In(challengerIds) }
+    });
+    const challengers = new Map(users.map(({ id, username, nickname }) => [id, { username, nickname }]));
+    return rows.map(row => ({
+      ...this.metadata(row, user, manage, manage || target.submitterId === user.id),
+      challenger: challengers.get(row.challengerId)
+    }));
   }
 
   async mine(user: UserEntity, before?: number, id?: number) {

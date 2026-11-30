@@ -48,6 +48,7 @@ test(
     const { ProblemFileEntity } = require("../dist/problem/problem-file.entity");
     const { SubmissionDetailEntity } = require("../dist/submission/submission-detail.entity");
     const { SubmissionEntity } = require("../dist/submission/submission.entity");
+    const { SubmissionService } = require("../dist/submission/submission.service");
     const { UserEntity } = require("../dist/user/user.entity");
     const { RedisService } = require("../dist/redis/redis.service");
     const { NestFactory } = require("@nestjs/core");
@@ -111,6 +112,8 @@ test(
       const manager = await givenUser("m", true);
       const author = await givenUser("a", false, 1);
       const challenger = await givenUser("c", false, 0, Math.floor(Date.now() / 1000));
+      challenger.nickname = "Hack fixture nickname";
+      await users.update(challenger.id, { nickname: challenger.nickname });
       const privateAuthor = await givenUser("p");
       const authorToken = await app.get(AuthSessionService).newSession(author, "127.0.0.1", "hack-fixture");
       const challengeToken = await app.get(AuthSessionService).newSession(challenger, "127.0.0.1", "hack-fixture");
@@ -263,6 +266,16 @@ test(
         takeCount: 10
       };
       const detailQuery = id => ({ submissionId: String(id), locale: "zh_CN" });
+      const readSubmissions = async (filters, token) => {
+        const [status, response] = await post(
+          "submission/querySubmission",
+          { takeCount: 20, locale: "zh_CN", ...filters },
+          token
+        );
+        assert.equal(status, 201, JSON.stringify(response));
+        assert.equal(response.error, undefined);
+        return response;
+      };
       const targetQuery = { id: target.id, contestId: contest.id };
       assert.deepEqual(await post("hack/targets", contestScope), [
         201,
@@ -330,6 +343,15 @@ test(
         (await post("hack/target", { id: privateTarget.id }, privateAuthorToken))[1].target.id,
         privateTarget.id
       );
+      const [selfHackStatus, selfHack] = await post(
+        "hack/create",
+        { id: privateTarget.id, input: "7\n" },
+        privateAuthorToken
+      );
+      assert.equal(selfHackStatus, 201, JSON.stringify(selfHack));
+      assert.equal(selfHack.targetSubmissionId, privateTarget.id);
+      assert.equal(selfHack.challengerId, privateAuthor.id);
+      assert.equal((await post("hack/cancel", { id: selfHack.id }, privateAuthorToken))[0], 201);
 
       const preservedInput = "\n  4  \n\n";
       const [createdStatus, created] = await post("hack/create", { id: target.id, input: preservedInput });
@@ -338,6 +360,8 @@ test(
       assert.equal((await post("hack/create", { id: target.id, input: "5\n" }))[1].message, "HACK_ALREADY_PENDING");
       await submissionRepo.update(qualifyingAC.id, { status: "WrongAnswer" });
       assert.deepEqual(await post("hack/target", targetQuery), [201, { target: null }]);
+      assert.equal((await post("hack/history", { id: target.id }))[0], 404);
+      assert.equal((await post("hack/history", { id: target.id }, ""))[0], 401);
       assert.equal((await post("hack/create", { id: adminTarget.id, input: "5\n" }))[0], 404);
       assert.equal((await post("hack/create", { id: target.id, input: preservedInput }))[1].id, created.id);
       await submissionRepo.update(qualifyingAC.id, { status: "Accepted" });
@@ -392,6 +416,25 @@ test(
       assert.deepEqual(await post("hack/target", { id: target.id, contestId: contest.id }), [201, { target: null }]);
       assert.equal(+final.submitTime, +target.submitTime);
       assert.equal((await users.findOneByOrFail({ id: author.id })).acceptedProblemCount, 0);
+      for (const filters of [{ problemId: problem.id }, { contestId: contest.id, contestProblemIndex: 1 }, {}]) {
+        const visible = await readSubmissions(filters, authorToken);
+        assert.equal(visible.permissionViewOthers, true);
+        assert.ok(visible.submissions.some(row => row.id === adminTarget.id));
+      }
+      const adminDetails = (await post("submission/getSubmissionDetail", detailQuery(adminTarget.id), authorToken))[1];
+      assert.equal(adminDetails.content.code, "int main() {}");
+      const scopedStats = (await post("submission/querySubmissionStatistics", statsQuery, authorToken))[1];
+      assert.ok(scopedStats.submissions.some(row => row.id === adminTarget.id));
+      assert.deepEqual(
+        await post("submission/downloadSubmissionFile", { submissionId: adminTarget.id, filename: "answer.zip" }, authorToken),
+        [201, { error: "NO_SUCH_FILE" }]
+      );
+      assert.equal(await app.get(SubmissionService).canReadProgress(author.id, adminTarget), true);
+      assert.equal((await post("hack/history", { id: adminTarget.id }, authorToken))[0], 201);
+      assert.deepEqual(await post("hack/target", { id: adminTarget.id, contestId: contest.id }, authorToken), [
+        201,
+        { target: null }
+      ]);
       assert.equal((await post("hack/download", { id: created.id, input: true, output: true }))[0], 404);
       assert.equal((await post("hack/download", { id: created.id, input: true, output: true }, managerToken))[0], 201);
       const [ordinaryStatus, ordinaryDownload] = await post(
@@ -419,7 +462,22 @@ test(
         [preservedInput, "16\n"]
       );
       assert.equal(download.remaining, isolatedConfig.resourceLimit.problemTestdataDailyDownloadFiles - 3);
-      assert.equal((await post("hack/history", { id: target.id }, authorToken))[1][0].challengerId, undefined);
+      const readHistory = async (id, token) => {
+        const [status, history] = await post("hack/history", { id }, token);
+        assert.equal(status, 201, JSON.stringify(history));
+        return history;
+      };
+      const challengerName = { username: challenger.username, nickname: challenger.nickname };
+      for (const token of [authorToken, privateAuthorToken, challengeToken, managerToken]) {
+        const [record] = await readHistory(target.id, token);
+        assert.equal(record.id, created.id);
+        assert.equal(record.state, "Succeeded");
+        assert.deepEqual(record.challenger, challengerName);
+        assert.equal(record.challengerId, [challengeToken, managerToken].includes(token) ? challenger.id : undefined);
+        assert.equal(record.input, undefined);
+        assert.equal(record.canDownload, [authorToken, managerToken].includes(token));
+        assert.equal(record.canRevoke, token === managerToken);
+      }
 
       const rowRepo = db.getRepository(HackAttemptEntity);
       const storage = isolatedConfig.services.minio;
@@ -464,6 +522,9 @@ test(
       });
       assert.equal((await post("submission/rejudgeSubmission", { submissionId: target.id }, managerToken))[0], 201);
       const rejudge = await ordinaryTask;
+      const whilePending = await readSubmissions({ problemId: problem.id }, authorToken);
+      assert.equal(whilePending.permissionViewOthers, false);
+      assert.ok(whilePending.submissions.every(row => row.submitter.id === author.id));
       socket.emit("progress", {
         taskMeta: { taskId: rejudge.taskId, type: rejudge.type },
         progress: { progressType: "Finished", status: "Accepted", score: 100, totalOccupiedTime: 0.1 }
@@ -476,6 +537,7 @@ test(
       assert.ok(replay, "ordinary rejudge queued a new Hack verification");
       assert.equal(Buffer.from(replay.referenceOutput).toString(), "16\n");
       assert.equal(await successfulHackCount(), 1, "an in-flight recheck retains the successful Hack");
+      assert.equal((await readSubmissions({ problemId: problem.id }, authorToken)).permissionViewOthers, true);
       assert.equal(await rpc("finishHack", { ...report, taskId: replay.taskId }), true);
       assert.equal(await successfulHackCount(), 1, "reconfirming the same Hack adds no success");
       assert.equal((await submissionRepo.findOneByOrFail({ id: target.id })).status, "WrongAnswer");
@@ -497,6 +559,10 @@ test(
       assert.equal(overQuotaStatus, 409);
       assert.equal(overQuota.message, "HACK_DAILY_LIMIT");
       assert.equal(await successfulHackCount(), 0, "invalid inputs add no successes");
+      await users.update(challenger.id, { nickname: "" });
+      const [invalidRecord] = await readHistory(target.id, privateAuthorToken);
+      assert.equal(invalidRecord.state, "InvalidInput");
+      assert.deepEqual(invalidRecord.challenger, { username: challenger.username, nickname: "" });
 
       const board = async (id, ranklistScope = "official") => {
         const [status, response] = await post("contest/getContestRanklist", {
@@ -784,6 +850,17 @@ test(
       await check(oldBad, "PartiallyCorrect", 97);
       await check(oldGood, "Accepted", 100);
       await check(excluded, "Accepted", 100);
+      const historicalViewer = await users.findOneByOrFail({ id: oldBad.submitterId });
+      assert.equal(historicalViewer.acceptedProblemCount, 0);
+      const historicalToken = await app.get(AuthSessionService).newSession(historicalViewer, "127.0.0.1", "hack-fixture");
+      const visibleAfterExtra = await readSubmissions({ problemId: extraProblem.id }, historicalToken);
+      assert.equal(visibleAfterExtra.permissionViewOthers, true);
+      assert.ok(visibleAfterExtra.submissions.some(row => row.id === oldGood.id));
+      assert.equal(
+        (await post("submission/getSubmissionDetail", detailQuery(oldGood.id), historicalToken))[1].content.code,
+        "int main() {}"
+      );
+      assert.equal((await readSubmissions({ problemId: problem.id }, historicalToken)).permissionViewOthers, false);
 
       const consume = () =>
         new Promise(resolve => {

@@ -221,15 +221,51 @@ export class SubmissionService
   async canViewOtherSubmissions(user: UserEntity, contest?: ContestEntity, problemId?: number): Promise<boolean> {
     if (!user) return false;
     if (user.isAdmin) return true;
-    const accepted = problemId
-      ? await this.getUserProblemAcceptedSubmissionCount(user.id, problemId)
-      : user.acceptedProblemCount;
-    if (!accepted) return false;
-    return (
-      !contest ||
-      (this.contestService.isEnded(contest) &&
-        (await this.contestService.userHasPermission(user, contest, ContestPermissionType.View)))
-    );
+    if (
+      contest &&
+      (!this.contestService.isEnded(contest) ||
+        !(await this.contestService.userHasPermission(user, contest, ContestPermissionType.View)))
+    ) {
+      return false;
+    }
+    return await this.hasPassedOrdinaryTests(user.id, problemId);
+  }
+
+  private async hasPassedOrdinaryTests(userId: number, problemId?: number): Promise<boolean> {
+    const query = this.ordinaryAcceptedSubmissions(userId);
+    if (problemId != null) query.andWhere("passed.problemId = :passedProblemId", { passedProblemId: problemId });
+    return !!(await query.limit(1).getRawOne());
+  }
+
+  private ordinaryAcceptedSubmissions(userId: number) {
+    // The original verdict survives an extra-test deduction or a direct Hack in separate result fields.
+    return this.submissionRepository
+      .createQueryBuilder("passed")
+      .select("1")
+      .where("passed.submitterId = :viewerId", { viewerId: userId })
+      .andWhere(
+        `(passed.status = :ordinaryAccepted OR (
+          passed.taskId IS NULL AND passed.status <> :canceledStatus AND (
+            (passed.extraTestsRevision IS NOT NULL AND EXISTS (
+              SELECT 1 FROM submission_detail AS detail WHERE detail.submissionId = passed.id
+                AND JSON_UNQUOTE(JSON_EXTRACT(detail.result, '$.extraTests.ordinaryStatus')) = :ordinaryAccepted
+            )) OR EXISTS (
+              SELECT 1 FROM hack_attempt AS hack WHERE hack.targetSubmissionId = passed.id
+                AND hack.revokedAt IS NULL AND hack.extraTestCaseId IS NULL
+                AND ((hack.state = :successfulHack
+                  AND JSON_UNQUOTE(JSON_EXTRACT(hack.regularResult, '$.status')) = :ordinaryAccepted)
+                  OR (hack.replay = TRUE AND hack.targetRevision = passed.judgeResultRevision
+                    AND hack.state IN (:...replayingHackStates)))
+            )
+          )
+        ))`,
+        {
+          ordinaryAccepted: SubmissionStatus.Accepted,
+          canceledStatus: SubmissionStatus.Canceled,
+          successfulHack: HackState.Succeeded,
+          replayingHackStates: [HackState.Queued, HackState.Running]
+        }
+      );
   }
 
   async canReadProgress(viewerId: number, submission: SubmissionEntity): Promise<boolean> {
@@ -350,11 +386,10 @@ export class SubmissionService
                   })
                 );
                 if (viewerId) {
-                  others.andWhere(
-                    `EXISTS (SELECT 1 FROM submission own WHERE own.submitterId = :viewerId
-                  AND own.problemId = ${queryBuilder.alias}.problemId AND own.status = :acceptedStatus)`,
-                    { viewerId, acceptedStatus: SubmissionStatus.Accepted }
+                  const passed = this.ordinaryAcceptedSubmissions(viewerId).andWhere(
+                    `passed.problemId = ${queryBuilder.alias}.problemId`
                   );
+                  others.andWhere(`EXISTS (${passed.getQuery()})`, passed.getParameters());
                 }
               })
             );

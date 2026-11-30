@@ -103,8 +103,8 @@ function fixture({ pending = false, contest = runningContest, sameProblemAC = 0 
   const submissionService = create(SubmissionService, {
     contestService,
     userService: { findUserById: async id => users.find(user => user.id === id) },
-    getUserProblemAcceptedSubmissionCount: async (id, problemId) =>
-      id === outsider.id && problemId === problem.id ? sameProblemAC : 0,
+    hasPassedOrdinaryTests: async (id, problemId) =>
+      id === outsider.id && (problemId == null || problemId === problem.id) && sameProblemAC > 0,
     groupService: group.service,
     problemService: { userHasPermission: async () => false, findProblemById: async () => problem },
     userPrivilegeService: { userHasPrivilege: async user => !!user?.isAdmin },
@@ -266,7 +266,7 @@ test("ordinary assessment lists stay scoped to self and reject other submitter f
 
 const endedContest = { ...runningContest, endTime: new Date(Date.now() - 1000) };
 
-test("ordinary users unlock admin and nonpublic submissions with an effective AC on the same accessible problem", async () => {
+test("ordinary users unlock admin and nonpublic submissions after passing the same accessible problem's ordinary tests", async () => {
   for (const count of [0, 1, 2]) {
     const { submissionService: service } = fixture({ sameProblemAC: count, contest: endedContest });
     service.contestService.userHasPermission = async () => true;
@@ -337,7 +337,7 @@ test("qualified users can read and download official and post-contest submission
 test("qualification does not bypass running, upcoming, inaccessible or missing contests", async () => {
   const user = { ...outsider, acceptedProblemCount: 1000 };
   for (const contest of [runningContest, { ...runningContest, startTime: new Date(Date.now() + 30000) }]) {
-    const f = fixture({ contest });
+    const f = fixture({ contest, sameProblemAC: 1 });
     f.contestService.userHasPermission = async () => true;
     assert.equal(await f.submissionService.userHasPermission(user, submission, "View"), false);
     f.record.isPublic = true;
@@ -347,14 +347,14 @@ test("qualification does not bypass running, upcoming, inaccessible or missing c
     const result = await f.controller.querySubmission(user, { contestId: contest.id, submitter: member.username });
     assert.equal(result.error, "PERMISSION_DENIED");
   }
-  const f = fixture({ contest: endedContest });
+  const f = fixture({ contest: endedContest, sameProblemAC: 1 });
   assert.equal(await f.submissionService.userHasPermission(user, submission, "View"), false, "different group");
   f.contestService.findContestById = async () => null;
   assert.equal(await f.submissionService.userHasPermission(user, submission, "View"), false);
 });
 
 test("global qualified lists include practice submissions on public problems and only accessible ended contests", async () => {
-  const f = fixture({ contest: endedContest });
+  const f = fixture({ contest: endedContest, sameProblemAC: 1 });
   f.contestService.queryContests = async () => [[endedContest, { ...runningContest, id: 31 }], 2];
   const result = await f.controller.querySubmission(
     { ...outsider, acceptedProblemCount: 400 },
@@ -365,11 +365,11 @@ test("global qualified lists include practice submissions on public problems and
   assert.deepEqual(f.queryArgs[10], [endedContest.id]);
 });
 
-test("losing the last effective AC revokes detail and existing progress permissions", async () => {
+test("losing the last ordinary pass revokes detail and existing progress permissions", async () => {
   const { submissionService: service } = fixture({ contest: endedContest, sameProblemAC: 1 });
   service.contestService.userHasPermission = async () => true;
   assert.equal(await service.canReadProgress(outsider.id, submission), true);
-  service.getUserProblemAcceptedSubmissionCount = async () => 0;
+  service.hasPassedOrdinaryTests = async () => false;
   assert.equal(await service.canReadProgress(outsider.id, submission), false);
   assert.equal(await service.userHasPermission(outsider, submission, "View"), false);
 });
@@ -414,7 +414,11 @@ test("qualified SQL scope keeps contest restrictions grouped with practice and o
       queries.push(builder.getQuery());
       return [];
     };
-    const service = create(SubmissionService, { submissionRepository: { createQueryBuilder: () => builder } });
+    const service = create(SubmissionService, {
+      submissionRepository: {
+        createQueryBuilder: alias => (alias ? source.createQueryBuilder().from("submission", alias) : builder)
+      }
+    });
     await service.querySubmissions(
       null,
       endedContest.id,
@@ -435,7 +439,8 @@ test("qualified SQL scope keeps contest restrictions grouped with practice and o
     );
     assert.doesNotMatch(queries[0], /isAdmin/);
     assert.deepEqual(builder.getParameters().allowedSubmitterIds, [outsider.id]);
-    assert.match(queries[0], /EXISTS \(SELECT 1 FROM submission own WHERE own.submitterId = :viewerId/);
+    assert.match(queries[0], /EXISTS \(SELECT 1 FROM `submission` `passed` WHERE passed.submitterId = :viewerId/);
+    assert.match(queries[0], /passed.problemId = submission.problemId/);
     if (contestIds.length) {
       assert.match(queries[0], /OR contestId IN \(:\.\.\.otherSubmissionContestIds\)/);
       assert.deepEqual(builder.getParameters().otherSubmissionContestIds, contestIds);
