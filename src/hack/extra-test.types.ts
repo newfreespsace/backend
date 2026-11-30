@@ -33,6 +33,7 @@ export interface ExtraTestResult {
   baseRevision?: string;
   ordinaryScore: number;
   ordinaryStatus: SubmissionStatus;
+  testcases?: (SubmissionStatus | "Waiting" | "Running" | "Skipped")[];
   failedCaseId?: number;
   verdict?: SubmissionStatus;
 }

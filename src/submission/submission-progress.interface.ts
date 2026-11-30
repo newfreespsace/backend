@@ -28,8 +28,9 @@ export interface SubmissionProgress<TestcaseResult extends SubmissionTestcaseRes
   status?: SubmissionStatus;
   score?: number;
   totalOccupiedTime?: number;
-  extraTests?: ExtraTestResult;
   extraTestsVersion?: string;
+
+  extraTests?: ExtraTestResult;
 
   // Only attached to the short-lived finished progress event. It is deliberately
   // added after the judge result is saved, so it isn't persisted in submission_detail.result.

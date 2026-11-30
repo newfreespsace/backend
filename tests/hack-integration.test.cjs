@@ -56,6 +56,7 @@ test(
     const { DataSource } = require("typeorm");
     const { io } = require(require.resolve("socket.io-client", { paths: [path.resolve(__dirname, "../../judge")] }));
     const parser = require("socket.io-msgpack-parser");
+    const { patch } = require("jsondiffpatch");
 
     const clients = new Set();
     const getClient = RedisService.prototype.getClient;
@@ -72,6 +73,7 @@ test(
     }
     let app;
     let socket;
+    let detailSocket;
     let judgeDisconnected;
     try {
       app = await NestFactory.create(AppModule, { logger: ["error", "warn"], abortOnError: false });
@@ -826,6 +828,7 @@ test(
                   baseRevision: task.extraInfo.extraTests.baseRevision,
                   ordinaryStatus: "Accepted",
                   ordinaryScore: 100,
+                  ...(task.extraInfo.extraTests.caseIds.length ? { testcases: [fails ? "WrongAnswer" : "Accepted"] } : {}),
                   ...(fails ? { failedCaseId: published.id, verdict: "WrongAnswer" } : {})
                 }
               }
@@ -906,6 +909,39 @@ test(
         0
       );
       assert.deepEqual(rerouted, [[newExtraTask.taskId, newExtraTask.type, newExtraTask.priority, true, true]]);
+      const newDetails = async () =>
+        (await post("submission/getSubmissionDetail", detailQuery(submitted.submissionId), managerToken))[1];
+      const pendingDetails = await newDetails();
+      assert.ok(pendingDetails.progressSubscriptionKey);
+      detailSocket = io(endpoint + "/submission-progress", {
+        path: "/api/socket",
+        transports: ["websocket"],
+        parser,
+        query: { subscriptionKey: pendingDetails.progressSubscriptionKey },
+        forceNew: true,
+        autoConnect: false
+      });
+      let detailMessage;
+      detailSocket.on("message", (id, delta) => {
+        if (id === submitted.submissionId) detailMessage = patch(detailMessage, delta);
+      });
+      await new Promise((resolve, reject) => {
+        detailSocket.once("connect", resolve);
+        detailSocket.once("connect_error", reject);
+        detailSocket.connect();
+      });
+      const extraProgress = {
+        version: newPlan.version,
+        baseRevision: newPlan.baseRevision,
+        ordinaryStatus: "Accepted",
+        ordinaryScore: 100
+      };
+      socket.emit("progress", {
+        taskMeta: { taskId: newExtraTask.taskId, type: newExtraTask.type },
+        progress: { progressType: "Running", extraTests: { ...extraProgress, testcases: ["Running"] } }
+      });
+      await waitFor(() => detailMessage?.progressDetail?.extraTests?.testcases?.[0] === "Running");
+      assert.deepEqual((await newDetails()).progress.extraTests.testcases, ["Running"]);
       socket.emit("progress", {
         taskMeta: { taskId: newExtraTask.taskId, type: newExtraTask.type },
         progress: {
@@ -914,12 +950,10 @@ test(
           score: 97,
           totalOccupiedTime: 1,
           extraTests: {
-            version: newPlan.version,
-            baseRevision: newPlan.baseRevision,
-            ordinaryStatus: "Accepted",
-            ordinaryScore: 100,
+            ...extraProgress,
             failedCaseId: published.id,
-            verdict: "WrongAnswer"
+            verdict: "WrongAnswer",
+            testcases: ["WrongAnswer"]
           }
         }
       });
@@ -927,6 +961,12 @@ test(
         const latest = await submissionRepo.findOneBy({ id: submitted.submissionId });
         return latest?.score === 97 && latest;
       });
+      await waitFor(() => detailMessage?.progressDetail?.progressType === "Finished");
+      assert.deepEqual(detailMessage.progressDetail.extraTests.testcases, ["WrongAnswer"]);
+      assert.deepEqual((await newDetails()).progress.extraTests.testcases, ["WrongAnswer"]);
+      const pastDetails = async id => (await post("submission/getSubmissionDetail", detailQuery(id), managerToken))[1];
+      assert.deepEqual((await pastDetails(oldBad.id)).progress.extraTests.testcases, ["WrongAnswer"]);
+      assert.deepEqual((await pastDetails(oldGood.id)).progress.extraTests.testcases, ["Accepted"]);
       const inFlight = consume();
       const [, inFlightSubmission] = await post(
         "submission/submit",
@@ -981,6 +1021,7 @@ test(
         assert.equal(restoration.extraInfo.extraTests.replayBase, true);
         assert.equal(await finishExtra(restoration), true);
         await check(restored, "Accepted", 100);
+        assert.equal((await pastDetails(restored.id)).progress.extraTests.testcases, undefined);
       }
       assert.deepEqual((await activeTests()).tests, []);
       assert.ok((await post("hack/history", { id: source.id }, managerToken))[1][0].revokedAt);
@@ -1040,6 +1081,7 @@ test(
       assert.equal(await finishAccepted(standardWork), true);
       assert.equal((await rowRepo.findOneByOrFail({ id: standardAttempt.id })).state, "Failed");
     } finally {
+      detailSocket?.disconnect();
       try {
         if (socket?.connected) {
           // Await the Redis cleanup and discard the delayed offline warning before closing Redis.
