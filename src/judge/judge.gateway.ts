@@ -145,7 +145,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
 
     // Now we are ready for consuming task
-    client.emit("ready", judgeClient.name, this.configService.config.judge, { hack: 1, extraTests: 1 });
+    client.emit("ready", judgeClient.name, this.configService.config.judge, { hack: 1, hackClaim: 2, extraTests: 1 });
 
     const message = `Judge client ${client.id} (${judgeClient.name}) connected from ${proxyAddr(
       client.request,
@@ -314,8 +314,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage("claimHack")
   async claimHack(@ConnectedSocket() client: Socket, @MessageBody() version: number): Promise<HackTask | false> {
-    if (version !== 1 || !(await this.checkConnection(client))) return false;
-    return (await this.judgeQueueService.hackDispatcher?.claim(client.id)) ?? false;
+    if ((version !== 1 && version !== 2) || !(await this.checkConnection(client))) return false;
+    return (await this.judgeQueueService.hackDispatcher?.claim(client.id, version === 2)) ?? false;
   }
 
   @SubscribeMessage("heartbeatHack")

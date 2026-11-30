@@ -3,7 +3,7 @@ import { Column, Entity, Index, PrimaryColumn, PrimaryGeneratedColumn } from "ty
 import { SubmissionStatus } from "@/submission/submission-status.enum";
 import { SubmissionProgress } from "@/submission/submission-progress.interface";
 
-import type { HackProgram, HackSnapshot } from "./hack.types";
+import type { HackProgram, HackReferenceProgram, HackSnapshot } from "./hack.types";
 
 @Entity("problem_hack_profile")
 export class ProblemHackProfileEntity {
@@ -23,7 +23,7 @@ export class ProblemHackProfileEntity {
   validator: HackProgram;
 
   @Column({ type: "json", nullable: true })
-  reference: HackProgram;
+  reference: HackReferenceProgram;
 }
 
 export enum HackState {

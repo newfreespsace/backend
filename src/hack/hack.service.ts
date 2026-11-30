@@ -215,11 +215,17 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       return this.locks.lock(extraTestLock(update.problemId), () =>
         this.db.transaction(async manager => {
           const profile = await manager.findOneBy(ProblemHackProfileEntity, { problemId: update.problemId });
+          const reference = update.reference && { ...update.reference };
+          if (reference) {
+            const useStandardIo = reference.useStandardIo ?? profile?.reference?.useStandardIo;
+            if (useStandardIo) reference.useStandardIo = true;
+            else delete reference.useStandardIo;
+          }
           await manager.save(ProblemHackProfileEntity, {
             ...update,
             extraTestsEnabled: update.extraTestsEnabled ?? profile?.extraTestsEnabled ?? false,
             validator: update.validator ?? null,
-            reference: update.reference ?? null
+            reference: reference ?? null
           });
           await this.extraTests.syncProfile(manager, update.problemId);
         })
@@ -334,10 +340,12 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     const { fileIo, checker, timeLimit, memoryLimit } = info;
     if (timeLimit <= 0 || timeLimit > 30000 || memoryLimit <= 0)
       throw new ConflictException("HACK_CONFIGURATION_INCOMPLETE");
+    const { useStandardIo, ...reference } = profile.reference;
     return {
       judgeInfo: { fileIo, checker, timeLimit, memoryLimit, extraSourceFiles: info.extraSourceFiles },
       validator: profile.validator,
-      reference: profile.reference,
+      reference,
+      ...(fileIo && useStandardIo && { referenceStandardIo: true }),
       testData,
       artifacts
     };
@@ -476,7 +484,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       .addSelect(["hack.snapshot", "hack.input", "hack.output", "hack.regularResult"]);
   }
 
-  async claim(worker: string): Promise<HackTask | null> {
+  async claim(worker: string, supportsStandardReference: boolean): Promise<HackTask | null> {
     const claim = await this.locks.lock("HackClaim", async () => {
       const now = new Date();
       const running = await this.attempts.countBy({ state: HackState.Running, leaseUntil: MoreThan(now) });
@@ -491,7 +499,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
           .where("contest.id = hack.contestId AND contest.officialRanklist IS NULL")
           .andWhere("(target.contestPhase IS NULL OR target.contestPhase = :officialPhase)")
           .andWhere("hack.createdAt >= TIMESTAMPADD(SECOND, :reviewSeconds, contest.endTime)");
-        const row = await candidates
+        candidates
           .where("(hack.state = :queued OR (hack.state = :running AND hack.leaseUntil <= :now)) AND hack.runs < :max", {
             queued: HackState.Queued,
             running: HackState.Running,
@@ -501,10 +509,11 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
           .andWhere(`NOT EXISTS ${waitingForOfficialRanklist.getQuery()}`, {
             officialPhase: ContestSubmissionPhase.Official,
             reviewSeconds: OFFICIAL_RANKLIST_REVIEW_SECONDS
-          })
-          .orderBy("hack.id", "ASC")
-          .setLock("pessimistic_write")
-          .getOne();
+          });
+        if (!supportsStandardReference) {
+          candidates.andWhere("JSON_EXTRACT(hack.snapshot, '$.referenceStandardIo') IS NULL");
+        }
+        const row = await candidates.orderBy("hack.id", "ASC").setLock("pessimistic_write").getOne();
         if (!row) return null;
         const target = await manager.findOneBy(SubmissionEntity, { id: row.targetSubmissionId });
         const detail = target && (await manager.findOneBy(SubmissionDetailEntity, { submissionId: target.id }));

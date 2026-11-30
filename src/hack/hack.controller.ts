@@ -123,6 +123,12 @@ class ProgramDto {
   compileAndRunOptions: unknown;
 }
 
+class ReferenceProgramDto extends ProgramDto {
+  @IsOptional()
+  @IsBoolean()
+  useStandardIo?: boolean;
+}
+
 class ProfileDto {
   @IsInt()
   @Min(1)
@@ -147,8 +153,8 @@ class ProfileDto {
 
   @IsOptional()
   @ValidateNested()
-  @Type(() => ProgramDto)
-  reference: ProgramDto;
+  @Type(() => ReferenceProgramDto)
+  reference: ReferenceProgramDto;
 }
 
 class ExtraTestsDto {

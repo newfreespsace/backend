@@ -356,6 +356,7 @@ test(
         socket.once("ready", (_name, _config, capabilities) => {
           try {
             assert.equal(capabilities.hack, 1);
+            assert.equal(capabilities.hackClaim, 2);
             assert.equal(capabilities.extraTests, 1);
             resolve();
           } catch (error) {
@@ -914,6 +915,53 @@ test(
       assert.equal(expiredLegacy.outputObject, null);
       await assert.rejects(minio.statObject(legacyBucket, legacyInput));
       await assert.rejects(minio.statObject(legacyBucket, legacyOutput));
+
+      const fileProblem = await problems.save({
+        ownerId: manager.id,
+        type: "Traditional",
+        isPublic: true,
+        locales: ["zh_CN"],
+        submissionCount: 1,
+        acceptedSubmissionCount: 1
+      });
+      const fileIo = { inputFilename: "p.in", outputFilename: "p.out" };
+      await db.getRepository(ProblemJudgeInfoEntity).save({
+        problemId: fileProblem.id,
+        submittable: true,
+        judgeInfo: { checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 128, subtasks: [], fileIo }
+      });
+      const fileTarget = await newSubmission(privateAuthor, null, { ...privatePractice, problemId: fileProblem.id });
+      const fileProfile = { ...profile, problemId: fileProblem.id, extraTestsEnabled: false };
+      const saveFileProfile = reference => post("hack/saveProfile", { ...fileProfile, reference }, managerToken);
+      const readFileProfile = async () => (await post("hack/profile", { id: fileProblem.id }, managerToken))[1];
+      assert.equal((await saveFileProfile({ ...program, useStandardIo: "true" }))[0], 400);
+      assert.equal((await saveFileProfile({ ...program, useStandardIo: true }))[0], 201);
+      assert.equal((await saveFileProfile(program))[0], 201, "an older form can omit the option");
+      assert.equal((await readFileProfile()).reference.useStandardIo, true);
+      const standardAttempt = await startHack(fileTarget);
+      assert.equal((await saveFileProfile({ ...program, useStandardIo: false }))[0], 201);
+      assert.equal((await readFileProfile()).reference.useStandardIo, undefined);
+      const fileAttempt = await startHack(fileTarget, privateAuthorToken);
+
+      const finishAccepted = work =>
+        rpc("finishHack", {
+          taskId: work.taskId,
+          report: { outcome: "Failed", verdict: "Accepted", output: Buffer.from("16\n") }
+        });
+      const fileWork = await rpc("claimHack", 1);
+      assert.equal(fileWork.snapshot.referenceStandardIo, undefined);
+      assert.deepEqual(fileWork.snapshot.judgeInfo.fileIo, fileIo);
+      assert.equal(await finishAccepted(fileWork), true);
+      assert.equal((await rowRepo.findOneByOrFail({ id: fileAttempt.id })).state, "Failed");
+      assert.equal((await rowRepo.findOneByOrFail({ id: standardAttempt.id })).state, "Queued");
+      assert.equal(await rpc("claimHack", 1), false);
+
+      const standardWork = await rpc("claimHack", 2);
+      assert.equal(standardWork.snapshot.referenceStandardIo, true);
+      assert.deepEqual(standardWork.snapshot.reference, program);
+      assert.deepEqual(standardWork.snapshot.judgeInfo.fileIo, fileIo);
+      assert.equal(await finishAccepted(standardWork), true);
+      assert.equal((await rowRepo.findOneByOrFail({ id: standardAttempt.id })).state, "Failed");
     } finally {
       try {
         if (socket?.connected) {

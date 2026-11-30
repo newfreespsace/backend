@@ -15,10 +15,15 @@ export interface HackProgram {
   compileAndRunOptions: unknown;
 }
 
+export interface HackReferenceProgram extends HackProgram {
+  useStandardIo?: boolean;
+}
+
 export interface HackSnapshot {
   judgeInfo: Pick<ProblemJudgeInfoTraditional, "timeLimit" | "memoryLimit" | "fileIo" | "checker" | "extraSourceFiles">;
   validator: HackProgram;
   reference: HackProgram;
+  referenceStandardIo?: true;
   testData: Record<string, string>;
   artifacts: Record<string, string>;
 }
@@ -39,7 +44,7 @@ export interface HackReport {
 }
 
 export interface HackDispatcher {
-  claim(worker: string): Promise<HackTask | null>;
+  claim(worker: string, supportsStandardReference: boolean): Promise<HackTask | null>;
   heartbeat(worker: string, taskId: string): Promise<boolean>;
   finish(worker: string, taskId: string, report: HackReport): Promise<boolean>;
 }
