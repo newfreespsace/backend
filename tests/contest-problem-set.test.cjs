@@ -10,13 +10,13 @@ const { ContestService, ContestPermissionType } = require("../dist/contest/conte
 
 const create = (Type, fields) => Object.assign(Object.create(Type.prototype), fields);
 
-function fixture({ ended, isPublic, canView = true }) {
+function fixture({ ended, isPublic, canView = true, started = true }) {
   const contest = {
     id: 1,
     holderId: 9,
     adminIds: [],
     problemIds: [20],
-    startTime: new Date("2000-01-01T00:00:00Z"),
+    startTime: new Date(started ? "2000-01-01T00:00:00Z" : "2099-01-01T00:00:00Z"),
     endTime: new Date(ended ? "2000-01-02T00:00:00Z" : "2100-01-01T00:00:00Z")
   };
   const problem = { id: 20, displayId: 1001, isPublic, locales: ["zh_CN"] };
@@ -25,6 +25,7 @@ function fixture({ ended, isPublic, canView = true }) {
     getProblemMeta: async () => ({ ...problem }),
     userHasPermission: async () => false,
     getProblemPreprocessedJudgeInfo: async () => [{}, true],
+    isHackEnabled: async () => true,
     getProblemLocalizedTitle: async () => "Example",
     getProblemLocalizedContent: async () => [],
     getProblemSamples: async () => [],
@@ -63,6 +64,7 @@ for (const isAdmin of [false, true]) {
         assert.equal(response.problem.meta.id, 20);
         assert.equal(response.problem.meta.displayId, undefined);
         assert.equal(response.problem.meta.isPublic, undefined);
+        assert.equal(response.problem.hackEnabled, true);
       });
     }
   }
@@ -76,4 +78,14 @@ test("problem set link does not bypass contest viewing permission", async () => 
   );
   assert.equal(response.error, "PERMISSION_DENIED");
   assert.equal(response.permissions, undefined);
+  assert.equal(response.problem, undefined);
+});
+
+test("the Hack flag follows the contest problem's unveil restrictions", async () => {
+  const controller = fixture({ ended: false, isPublic: true, started: false });
+  const request = { contestId: 1, pid: 1, locale: "zh_CN" };
+  assert.deepEqual(await controller.getContestProblem({ id: 2, isAdmin: false }, request), {
+    error: "CONTEST_NOT_STARTED"
+  });
+  assert.equal((await controller.getContestProblem({ id: 2, isAdmin: true }, request)).problem.hackEnabled, true);
 });

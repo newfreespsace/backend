@@ -27,12 +27,11 @@ import { JudgeQueueService } from "@/judge/judge-queue.service";
 import { logger } from "@/logger";
 import { ProblemJudgeInfoTraditional } from "@/problem-type/types/traditional/problem-judge-info.interface";
 import { SubmissionContentTraditional } from "@/problem-type/types/traditional/submission-content.interface";
-import { ProblemEntity, ProblemType } from "@/problem/problem.entity";
+import { ProblemEntity } from "@/problem/problem.entity";
 import { ProblemFileType } from "@/problem/problem-file.entity";
 import { ProblemPermissionType, ProblemService } from "@/problem/problem.service";
 import { localDateKey, TestdataQuotaService } from "@/problem/testdata-quota.service";
 import { LockService } from "@/redis/lock.service";
-import { SubmissionMethod } from "@/remote-judge/remote-judge.types";
 import { SubmissionDetailEntity } from "@/submission/submission-detail.entity";
 import { SubmissionProgressType } from "@/submission/submission-progress.interface";
 import { SubmissionStatus } from "@/submission/submission-status.enum";
@@ -52,7 +51,8 @@ import {
   HackDispatcher,
   HackReport,
   HackSnapshot,
-  HackTask
+  HackTask,
+  isHackProblem
 } from "./hack.types";
 
 const pending = [HackState.Queued, HackState.Running];
@@ -156,15 +156,8 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     );
   }
 
-  private localTraditional(problem: ProblemEntity) {
-    return (
-      problem?.type === ProblemType.Traditional &&
-      (!problem.submissionMethod || problem.submissionMethod === SubmissionMethod.Local)
-    );
-  }
-
   private async enabledProfile(problem: ProblemEntity) {
-    return this.localTraditional(problem) && (await this.profiles.findOneBy({ problemId: problem.id, enabled: true }));
+    return isHackProblem(problem) && (await this.profiles.findOneBy({ problemId: problem.id, enabled: true }));
   }
 
   private async isLocalTargetInContext(user: UserEntity, target: SubmissionEntity, problem: ProblemEntity) {
@@ -186,7 +179,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
   async getProfile(user: UserEntity, problemId: number) {
     const problem = await this.problems.findProblemById(problemId);
     if (
-      !this.localTraditional(problem) ||
+      !isHackProblem(problem) ||
       !(await this.problems.userHasPermission(user, problem, ProblemPermissionType.Modify))
     ) {
       throw new ForbiddenException();

@@ -24,6 +24,8 @@ import { AuditLogObjectType, AuditService } from "@/audit/audit.service";
 import { ProblemTypeFactoryService } from "@/problem-type/problem-type-factory.service";
 import { FileEntity } from "@/file/file.entity";
 import { escapeLike } from "@/database/database.utils";
+import { ProblemHackProfileEntity } from "@/hack/hack.entity";
+import { isHackProblem } from "@/hack/hack.types";
 
 import { ProblemJudgeInfo } from "./problem-judge-info.interface";
 import { ProblemSampleData } from "./problem-sample-data.interface";
@@ -138,6 +140,15 @@ export class ProblemService {
     return await this.problemRepository.findOneBy({
       displayId
     });
+  }
+
+  async isHackEnabled(problem: ProblemEntity): Promise<boolean> {
+    return (
+      isHackProblem(problem) &&
+      (await this.connection
+        .getRepository(ProblemHackProfileEntity)
+        .countBy({ problemId: problem.id, enabled: true })) > 0
+    );
   }
 
   async getProblemMeta(problem: ProblemEntity, includeStatistics?: boolean): Promise<ProblemMetaDto> {

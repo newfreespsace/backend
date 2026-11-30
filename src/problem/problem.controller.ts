@@ -445,7 +445,8 @@ export class ProblemController {
         (request.judgeInfoToBePreprocessed
           ? this.problemService.getProblemPreprocessedJudgeInfo(problem)
           : this.problemService.getProblemJudgeInfo(problem)
-        ).then(tuple => ([result.judgeInfo, result.submittable] = tuple))
+        ).then(tuple => ([result.judgeInfo, result.submittable] = tuple)),
+        this.problemService.isHackEnabled(problem).then(enabled => (result.hackEnabled = enabled))
       );
     }
 

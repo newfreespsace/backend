@@ -250,7 +250,10 @@ export class ContestController {
 
     const { locale } = request;
     const resultLocale = problem.locales.includes(locale) ? locale : problem.locales[0];
-    const [judgeInfo, submittable] = await this.problemService.getProblemPreprocessedJudgeInfo(problem);
+    const [[judgeInfo, submittable], hackEnabled] = await Promise.all([
+      this.problemService.getProblemPreprocessedJudgeInfo(problem),
+      this.problemService.isHackEnabled(problem)
+    ]);
     const [lastSubmission, lastAcceptedSubmission] = currentUser
       ? await Promise.all([
           this.submissionService
@@ -297,6 +300,7 @@ export class ContestController {
         additionalFiles: await this.problemService.listProblemFiles(problem, ProblemFileType.AdditionalFile, true),
         judgeInfo,
         submittable,
+        hackEnabled,
         discussionCount: await this.discussionService.getDiscussionCountOfProblem(problem),
         permissionOfCurrentUser: await this.problemService.getUserPermissions(currentUser, problem),
         lastSubmission: currentUser
