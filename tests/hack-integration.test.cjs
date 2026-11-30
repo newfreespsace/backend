@@ -813,6 +813,20 @@ test(
       assert.equal(sourceDetails.progress.extraTests.verdict, "WrongAnswer");
       assert.equal(sourceDetails.progress.extraTests.input, undefined);
 
+      const extraHash = `extra-test:${published.id}`;
+      const extraReference = { 0: { caseId: published.id, testcaseHash: extraHash } };
+      const extraCase = {
+        testcaseInfo: { timeLimit: 1000, memoryLimit: 128 },
+        status: "WrongAnswer",
+        score: 0,
+        time: 4,
+        memory: 512,
+        input: "16\n",
+        output: "16\n",
+        userOutput: "15\n",
+        userError: "debug\n"
+      };
+
       const nextExtraTask = () => waitFor(() => rpc("claimExtraTests", 1));
       const finishExtra = (task, fails = false, error = false) =>
         rpc("finishExtraTests", {
@@ -823,17 +837,23 @@ test(
                 progressType: "Finished",
                 status: fails ? "PartiallyCorrect" : "Accepted",
                 score: fails ? 97 : 100,
+                ...(task.extraInfo.extraTests.caseIds.length
+                  ? { testcaseResult: { [extraHash]: { ...extraCase, status: fails ? "WrongAnswer" : "Accepted" } } }
+                  : {}),
                 extraTests: {
                   version: task.extraInfo.extraTests.version,
                   baseRevision: task.extraInfo.extraTests.baseRevision,
                   ordinaryStatus: "Accepted",
                   ordinaryScore: 100,
-                  ...(task.extraInfo.extraTests.caseIds.length ? { testcases: [fails ? "WrongAnswer" : "Accepted"] } : {}),
+                  ...(task.extraInfo.extraTests.caseIds.length
+                    ? { testcases: [fails ? "WrongAnswer" : "Accepted"], testcaseDetails: extraReference }
+                    : {}),
                   ...(fails ? { failedCaseId: published.id, verdict: "WrongAnswer" } : {})
                 }
               }
         });
       const unknownSource = await nextExtraTask();
+      assert.equal(unknownSource.extraInfo.extraTests.reportTestcaseDetails, true);
       assert.equal(unknownSource.extraInfo.extraTests.replayBase, false);
       assert.deepEqual(unknownSource.extraInfo.extraTests.caseIds, [published.id]);
       assert.equal(await rpc("getExtraTest", { id: published.id + 1, taskId: unknownSource.taskId }), false);
@@ -864,6 +884,15 @@ test(
         "int main() {}"
       );
       assert.equal((await readSubmissions({ problemId: problem.id }, historicalToken)).permissionViewOthers, false);
+      const openDetails = (await post("submission/getSubmissionDetail", detailQuery(oldBad.id), historicalToken))[1];
+      assert.deepEqual(openDetails.progress.testcaseResult[extraHash], extraCase);
+      assert.equal(openDetails.permissionRejudge, false);
+      assert.equal((await getFile(`${lookup}/output`, historicalToken)).status, 403);
+      const { SiteSettingService } = require("../dist/site-setting/site-setting.service");
+      const hideTestcaseDetails = value => app.get(SiteSettingService).updatePreferencePatch(
+        { security: { hideSubmissionTestcaseDetailsForNormalUsers: value } }, manager
+      );
+      await hideTestcaseDetails(true);
 
       const consume = () =>
         new Promise(resolve => {
@@ -884,6 +913,7 @@ test(
       const newExtraTask = await ordinaryExtraTask;
       const newPlan = newExtraTask.extraInfo.extraTests;
       assert.deepEqual(newPlan.caseIds, [published.id]);
+      assert.equal(newPlan.reportTestcaseDetails, true);
       const otherTask = { taskId: "ordinary", type: "Submission", priority: 2, extraInfo: {} };
       const mixedQueue = [newExtraTask, otherTask];
       const rerouted = [];
@@ -909,9 +939,9 @@ test(
         0
       );
       assert.deepEqual(rerouted, [[newExtraTask.taskId, newExtraTask.type, newExtraTask.priority, true, true]]);
-      const newDetails = async () =>
-        (await post("submission/getSubmissionDetail", detailQuery(submitted.submissionId), managerToken))[1];
-      const pendingDetails = await newDetails();
+      const newDetails = async (token = managerToken) =>
+        (await post("submission/getSubmissionDetail", detailQuery(submitted.submissionId), token))[1];
+      const pendingDetails = await newDetails(historicalToken);
       assert.ok(pendingDetails.progressSubscriptionKey);
       detailSocket = io(endpoint + "/submission-progress", {
         path: "/api/socket",
@@ -949,11 +979,14 @@ test(
           status: "PartiallyCorrect",
           score: 97,
           totalOccupiedTime: 1,
+          subtasks: [{ score: 100, fullScore: 100, testcases: [{ testcaseHash: "ordinary" }] }],
+          testcaseResult: { ordinary: { ...extraCase, status: "Accepted", score: 100 }, [extraHash]: extraCase },
           extraTests: {
             ...extraProgress,
             failedCaseId: published.id,
             verdict: "WrongAnswer",
-            testcases: ["WrongAnswer"]
+            testcases: ["WrongAnswer"],
+            testcaseDetails: extraReference
           }
         }
       });
@@ -963,7 +996,21 @@ test(
       });
       await waitFor(() => detailMessage?.progressDetail?.progressType === "Finished");
       assert.deepEqual(detailMessage.progressDetail.extraTests.testcases, ["WrongAnswer"]);
-      assert.deepEqual((await newDetails()).progress.extraTests.testcases, ["WrongAnswer"]);
+      const hidden = (await newDetails(historicalToken)).progress;
+      assert.deepEqual(hidden.testcaseResult, detailMessage.progressDetail.testcaseResult);
+      for (const hash of ["ordinary", extraHash]) {
+        const result = hidden.testcaseResult[hash];
+        assert.equal(result.input, undefined);
+        assert.equal(result.output, undefined);
+        assert.equal(result.userOutput, undefined);
+        assert.equal(result.userError, extraCase.userError);
+        assert.equal(result.time, extraCase.time);
+        assert.equal(result.memory, extraCase.memory);
+      }
+      const adminExtraDetails = await newDetails();
+      assert.equal(adminExtraDetails.permissionRejudge, true);
+      assert.deepEqual(adminExtraDetails.progress.extraTests.testcaseDetails, extraReference);
+      assert.deepEqual(adminExtraDetails.progress.testcaseResult[extraHash], extraCase);
       const pastDetails = async id => (await post("submission/getSubmissionDetail", detailQuery(id), managerToken))[1];
       assert.deepEqual((await pastDetails(oldBad.id)).progress.extraTests.testcases, ["WrongAnswer"]);
       assert.deepEqual((await pastDetails(oldGood.id)).progress.extraTests.testcases, ["Accepted"]);
@@ -1023,6 +1070,11 @@ test(
         await check(restored, "Accepted", 100);
         assert.equal((await pastDetails(restored.id)).progress.extraTests.testcases, undefined);
       }
+      const restoredDetails = (await newDetails()).progress;
+      assert.equal(restoredDetails.testcaseResult.ordinary.status, "Accepted");
+      assert.equal(restoredDetails.testcaseResult[extraHash], undefined);
+      assert.equal((await getFile(`${lookup}/input`)).status, 404);
+      await hideTestcaseDetails(false);
       assert.deepEqual((await activeTests()).tests, []);
       assert.ok((await post("hack/history", { id: source.id }, managerToken))[1][0].revokedAt);
 

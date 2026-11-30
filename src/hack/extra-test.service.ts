@@ -259,7 +259,12 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
           select: ["id"]
         })
       : [];
-    return { version: batch.version, baseRevision: ordinaryRevision(data), caseIds: rows.map(row => row.id) };
+    return {
+      version: batch.version,
+      baseRevision: ordinaryRevision(data),
+      caseIds: rows.map(row => row.id),
+      reportTestcaseDetails: true
+    };
   }
 
   async forSubmission(problem: ProblemEntity, submission: SubmissionEntity, taskInfo: SubmissionTaskExtraInfo) {
@@ -511,9 +516,19 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
             const detail = await manager.findOneByOrFail(SubmissionDetailEntity, { submissionId: current.id });
             const replayBase =
               !progress.subtasks && detail.result?.extraTests?.baseRevision === progress.extraTests.baseRevision;
-            const result = replayBase
-              ? { ...detail.result, status: progress.status, score: progress.score, extraTests: progress.extraTests }
-              : progress;
+            let result = progress;
+            if (replayBase) {
+              const testcaseResult = { ...detail.result.testcaseResult };
+              for (const { testcaseHash } of Object.values(detail.result.extraTests?.testcaseDetails ?? {}))
+                delete testcaseResult[testcaseHash];
+              result = {
+                ...detail.result,
+                status: progress.status,
+                score: progress.score,
+                extraTests: progress.extraTests,
+                testcaseResult: { ...testcaseResult, ...progress.testcaseResult }
+              };
+            }
             await this.submissions.storeHackResult(manager, current, result, !replayBase);
             this.advance(batch);
             batch.refreshSubmissionId = current.id;

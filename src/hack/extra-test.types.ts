@@ -26,6 +26,7 @@ export interface ExtraTestPlan {
   baseRevision: string;
   caseIds: number[];
   replayBase?: boolean;
+  reportTestcaseDetails?: boolean;
 }
 
 export interface ExtraTestResult {
@@ -34,6 +35,7 @@ export interface ExtraTestResult {
   ordinaryScore: number;
   ordinaryStatus: SubmissionStatus;
   testcases?: (SubmissionStatus | "Waiting" | "Running" | "Skipped")[];
+  testcaseDetails?: Record<number, { caseId: number; testcaseHash: string }>;
   failedCaseId?: number;
   verdict?: SubmissionStatus;
 }
