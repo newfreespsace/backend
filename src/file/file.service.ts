@@ -20,6 +20,7 @@ import { FileUploadInfoDto, SignedFileUploadRequestDto } from "./dto";
 const FILE_UPLOAD_EXPIRE_TIME = 10 * 60;
 // 20 minutes download expire time
 const FILE_DOWNLOAD_EXPIRE_TIME = 20 * 60 * 60;
+export const HACK_OBJECT_PREFIX = "hack/";
 
 interface FileObjectKeyOptions {
   objectKeyPrefix?: string;
@@ -99,6 +100,8 @@ export class FileService implements OnModuleInit {
 
   private readonly bucket: string;
 
+  private readonly legacyHackBucket: string;
+
   private readonly minioSigner: Record<
     MinioSignFor,
     {
@@ -125,6 +128,7 @@ export class FileService implements OnModuleInit {
       ...commonOptions
     });
     this.bucket = config.bucket;
+    this.legacyHackBucket = config.hackBucket ?? `${config.bucket}-hack`;
     this.minioSigner = {
       [MinioSignFor.UserUpload]: {
         client: new MinioClient({
@@ -400,6 +404,32 @@ export class FileService implements OnModuleInit {
     return await this.minioClient.getObject(this.bucket, uuid);
   }
 
+  async putHackFile(file: Buffer | string): Promise<string> {
+    const key = HACK_OBJECT_PREFIX + crypto.randomBytes(16).toString("base64url");
+    if (typeof file === "string") await this.minioClient.fPutObject(this.bucket, key, file);
+    else await this.minioClient.putObject(this.bucket, key, file);
+    return key;
+  }
+
+  async getHackFile(key: string): Promise<Readable> {
+    return await this.minioClient.getObject(this.getHackFileBucket(key), key);
+  }
+
+  async deleteHackFile(key: string): Promise<void> {
+    await this.minioClient.removeObject(this.getHackFileBucket(key), key);
+  }
+
+  listHackFiles() {
+    return this.minioClient.listObjectsV2(this.bucket, HACK_OBJECT_PREFIX, true);
+  }
+
+  private getHackFileBucket(key: string): string {
+    if (key.startsWith(HACK_OBJECT_PREFIX)) return this.bucket;
+    if (this.legacyHackBucket !== this.bucket && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(key))
+      return this.legacyHackBucket;
+    throw new Error("Invalid Hack object key.");
+  }
+
   async getFileStreamByObjectKey(uuid: string, options: FileObjectKeyOptions = {}): Promise<Readable> {
     return await this.minioClient.getObject(this.bucket, this.getObjectKey(uuid, options));
   }
@@ -419,6 +449,7 @@ export class FileService implements OnModuleInit {
     await new Promise((resolve, reject) => {
       const promises: Promise<void>[] = [];
       stream.on("data", object => {
+        if (!object.name || object.name.startsWith(HACK_OBJECT_PREFIX)) return;
         promises.push(
           (async () => {
             const uuid = object.name;

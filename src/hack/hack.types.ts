@@ -4,8 +4,9 @@ import type { SubmissionContentTraditional } from "@/problem-type/types/traditio
 import type { SubmissionStatus } from "@/submission/submission-status.enum";
 
 export const HACK_INPUT_DEFAULT = 1024 * 1024;
-export const HACK_INPUT_MAX = 4 * 1024 * 1024;
-export const HACK_OUTPUT_MAX = 4 * 1024 * 1024;
+export const HACK_INPUT_MAX = 64 * 1024 * 1024;
+export const HACK_TEXT_MAX = 4 * 1024 * 1024;
+export const HACK_OUTPUT_MAX = 64 * 1024 * 1024;
 export const HACK_DAILY_LIMIT = 10;
 
 export interface HackProgram {

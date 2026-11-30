@@ -1,4 +1,9 @@
 import { createHash, randomUUID } from "crypto";
+import { mkdtemp, open, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+import { Readable } from "stream";
+import { buffer } from "stream/consumers";
 
 import {
   BadRequestException,
@@ -17,7 +22,7 @@ import { CodeLanguageService } from "@/code-language/code-language.service";
 import { ConfigService } from "@/config/config.service";
 import { ContestEntity, ContestType } from "@/contest/contest.entity";
 import { ContestPermissionType, ContestService, OFFICIAL_RANKLIST_REVIEW_SECONDS } from "@/contest/contest.service";
-import { FileService } from "@/file/file.service";
+import { FileService, HACK_OBJECT_PREFIX } from "@/file/file.service";
 import { JudgeQueueService } from "@/judge/judge-queue.service";
 import { logger } from "@/logger";
 import { ProblemJudgeInfoTraditional } from "@/problem-type/types/traditional/problem-judge-info.interface";
@@ -41,7 +46,9 @@ import { extraTestLock, isExtraTestSubmission } from "./extra-test.types";
 import {
   HACK_DAILY_LIMIT,
   HACK_INPUT_DEFAULT,
+  HACK_INPUT_MAX,
   HACK_OUTPUT_MAX,
+  HACK_TEXT_MAX,
   HackDispatcher,
   HackReport,
   HackSnapshot,
@@ -49,6 +56,13 @@ import {
 } from "./hack.types";
 
 const pending = [HackState.Queued, HackState.Running];
+const unsuccessful = [
+  HackState.Failed,
+  HackState.InvalidInput,
+  HackState.Obsolete,
+  HackState.JudgeError,
+  HackState.Canceled
+];
 const failureVerdicts = new Set([
   SubmissionStatus.WrongAnswer,
   SubmissionStatus.RuntimeError,
@@ -330,6 +344,62 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
   }
 
   async create(user: UserEntity, targetId: number, text: string) {
+    const input = Buffer.from(text, "utf8");
+    if (input.length > HACK_TEXT_MAX || input.toString("utf8") !== text)
+      throw new BadRequestException("HACK_INPUT_INVALID");
+    return await this.createWithInput(user, targetId, input, input.length, hash(input));
+  }
+
+  async createFromFile(user: UserEntity, targetId: number, source: Readable, length?: string) {
+    if (!user) throw new ForbiddenException();
+    const submission = await this.submissions.findSubmissionById(targetId);
+    const target = submission && (await this.target(user, targetId, submission.contestId));
+    if (!target) throw new NotFoundException();
+    const limit = Math.min(target.inputLimit, HACK_INPUT_MAX);
+    if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit))
+      throw new BadRequestException("HACK_INPUT_INVALID");
+
+    const directory = await mkdtemp(join(tmpdir(), "nsoj-hack-"));
+    const filename = join(directory, "input");
+    try {
+      const file = await open(filename, "wx", 0o600);
+      const digest = createHash("sha256");
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let size = 0;
+      try {
+        for await (const chunk of source.iterator({ destroyOnReturn: false })) {
+          size += chunk.length;
+          if (size > limit) throw new BadRequestException("HACK_INPUT_INVALID");
+          this.checkInputEncoding(decoder, chunk);
+          digest.update(chunk);
+          await file.writeFile(chunk); // eslint-disable-line no-await-in-loop
+        }
+        this.checkInputEncoding(decoder);
+      } finally {
+        source.resume();
+        await file.close();
+      }
+      return await this.createWithInput(user, targetId, filename, size, digest.digest("hex"));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  private checkInputEncoding(decoder: TextDecoder, chunk?: Buffer) {
+    try {
+      decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      throw new BadRequestException("HACK_INPUT_INVALID");
+    }
+  }
+
+  private async createWithInput(
+    user: UserEntity,
+    targetId: number,
+    input: Buffer | string,
+    size: number,
+    inputHash: string
+  ) {
     if (!user) throw new ForbiddenException();
     const initial = await this.submissions.findSubmissionById(targetId);
     if (!initial) throw new NotFoundException();
@@ -337,8 +407,6 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       this.submissions.lockSubmission(initial, true, async (target, problem) => {
         if (!(await this.isLocalTargetInContext(user, target, problem))) throw new NotFoundException();
         const canChallenge = await this.submissions.canViewOtherSubmissions(user, undefined, problem.id);
-        const input = Buffer.from(text, "utf8");
-        const inputHash = hash(input);
         const base = { challengerId: user.id, targetSubmissionId: target.id, inputHash };
         if (!canChallenge || target.status !== SubmissionStatus.Accepted || target.taskId) {
           const existing = await this.attempts.findOne({ where: base, order: { id: "DESC" } });
@@ -348,8 +416,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         }
         const profile = await this.enabledProfile(problem);
         if (!profile) throw new ConflictException("HACK_DISABLED");
-        if (input.toString("utf8") !== text || input.length > profile.inputLimit)
-          throw new BadRequestException("HACK_INPUT_INVALID");
+        if (size > profile.inputLimit || size > HACK_INPUT_MAX) throw new BadRequestException("HACK_INPUT_INVALID");
         const snapshot = await this.snapshot(problem, profile, target.codeLanguage);
         const extraTestsConfigHash = await this.extraTests.sourceConfig(problem, target, profile);
         const quotaDay = localDateKey();
@@ -358,6 +425,9 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
           snapshotHash: hash(JSON.stringify(snapshot)),
           targetRevision: target.judgeResultRevision ?? "legacy"
         };
+        const existing = await this.attempts.findOneBy(unique);
+        if (existing) return this.metadata(existing, user, false);
+        const inputObject = await this.files.putHackFile(input);
         const created = await this.db.transaction(async manager => {
           // The account row serializes admission across backend replicas and quota days.
           await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
@@ -384,7 +454,8 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
               contestId: target.contestId,
               targetUserId: target.submitterId,
               snapshot,
-              input,
+              inputObject,
+              inputFile: typeof input === "string",
               extraTestsConfigHash,
               quotaDay,
               state: HackState.Queued,
@@ -392,6 +463,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
             })
           );
         });
+        if (created.inputObject !== inputObject) await this.discardObject(inputObject);
         return this.metadata(created, user, false);
       })
     );
@@ -405,11 +477,11 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
   }
 
   async claim(worker: string): Promise<HackTask | null> {
-    return await this.locks.lock("HackClaim", async () => {
+    const claim = await this.locks.lock("HackClaim", async () => {
       const now = new Date();
       const running = await this.attempts.countBy({ state: HackState.Running, leaseUntil: MoreThan(now) });
       if (running >= this.config.config.resourceLimit.hackConcurrentTasks) return null;
-      const claim = await this.db.transaction(async manager => {
+      return await this.db.transaction(async manager => {
         const candidates = this.loadTaskRow(manager);
         const waitingForOfficialRanklist = candidates
           .subQuery()
@@ -436,7 +508,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         if (!row) return null;
         const target = await manager.findOneBy(SubmissionEntity, { id: row.targetSubmissionId });
         const detail = target && (await manager.findOneBy(SubmissionDetailEntity, { submissionId: target.id }));
-        if (!target || !detail || !row.input || !this.matches(row, target)) {
+        if (!target || !detail || (!row.inputObject && !row.input) || !this.matches(row, target)) {
           row.state = HackState.Obsolete;
           row.finishedAt = now;
           row.taskId = null;
@@ -452,17 +524,26 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         await manager.save(row);
         return { row, target: detail.content as SubmissionContentTraditional };
       });
-      if (!claim) return null;
-      const { row, target } = claim;
+    });
+    if (!claim) return null;
+    const { row, target } = claim;
+    try {
+      const [input, referenceOutput] = await Promise.all([
+        row.inputObject ? this.files.getHackFile(row.inputObject).then(buffer) : row.input,
+        row.replay ? (row.outputObject ? this.files.getHackFile(row.outputObject).then(buffer) : row.output) : undefined
+      ]);
       return {
         taskId: row.taskId,
         snapshot: row.snapshot,
-        input: row.input,
-        referenceOutput: row.replay ? row.output : undefined,
+        input,
+        referenceOutput,
         target,
         outputLimit: HACK_OUTPUT_MAX
       };
-    });
+    } catch {
+      logger.warn("Hack task could not load its materials. The lease will be retried.");
+      return null;
+    }
   }
 
   private matches(row: HackAttemptEntity, target: SubmissionEntity) {
@@ -498,6 +579,7 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     const initial = await this.attempts.findOneBy({ worker, taskId });
     if (!initial) return false;
     if (initial.state !== HackState.Running) return true;
+    if (+initial.leaseUntil <= Date.now() !== expired) return false;
     const target = await this.submissions.findSubmissionById(initial.targetSubmissionId);
     if (!target) {
       await this.attempts.update(
@@ -505,6 +587,15 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
         { state: HackState.Obsolete, replay: false, finishedAt: new Date() }
       );
       return false;
+    }
+    let outputObject: string;
+    if (report.outcome === "Succeeded" && !initial.replay) {
+      try {
+        outputObject = await this.files.putHackFile(report.output);
+      } catch {
+        logger.warn("Hack reference output could not be saved. The task will be retried.");
+        report = { outcome: "JudgeError" };
+      }
     }
     return await this.submissions.lockSubmission(target, true, async (current, problem) => {
       if (!current || !problem) return false;
@@ -547,7 +638,8 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
             } else {
               row.state = HackState[report.outcome];
               row.verdict = report.verdict ?? null;
-              row.output = report.output ?? null;
+              row.outputObject = outputObject ?? null;
+              row.output = null;
               if (row.state === HackState.Succeeded) {
                 const detail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: current.id });
                 row.regularResult = detail.result;
@@ -709,9 +801,13 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       canCancel: mine && row.state === HackState.Queued && !row.replay,
       canDownload:
         canReadMaterials &&
-        [HackState.Succeeded, HackState.Failed].includes(row.state) &&
-        ((!row.revokedAt && row.state === HackState.Succeeded) ||
-          +(row.revokedAt ?? row.finishedAt) + KEEP_MS > Date.now()),
+        row.state === HackState.Succeeded &&
+        (!row.revokedAt || +row.revokedAt + KEEP_MS > Date.now()),
+      hasInput:
+        mine &&
+        (pending.includes(row.state) ||
+          (row.state === HackState.Succeeded && (!row.revokedAt || +row.revokedAt + KEEP_MS > Date.now()))),
+      inputFile: row.inputFile,
       canRevoke: manage && row.state === HackState.Succeeded && !row.revokedAt
     };
   }
@@ -739,27 +835,76 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
     if (id) query.andWhere("hack.id = :id", { id }).addSelect("hack.input");
     if (before) query.andWhere("hack.id < :before", { before });
     const rows = await query.orderBy("hack.id", "DESC").take(30).getMany();
-    return rows.map(row => ({ ...this.metadata(row, user, false), input: row.input?.toString("utf8") }));
+    return await Promise.all(
+      rows.map(async row => {
+        const metadata = this.metadata(row, user, false);
+        if (!id || !metadata.hasInput || row.inputFile) return metadata;
+        const input = row.inputObject ? await this.files.getHackFile(row.inputObject).then(buffer) : row.input;
+        return { ...metadata, input: input?.toString("utf8") };
+      })
+    );
   }
 
-  async download(user: UserEntity, id: number, input: boolean, output: boolean) {
-    const row = await this.loadTaskRow().where("hack.id = :id", { id }).getOne();
-    if (!row || !row.input || row.output == null || !this.metadata(row, user, false, true).canDownload)
-      throw new NotFoundException();
+  private async downloadableAttempt(user: UserEntity, id: number) {
+    if (!user) throw new ForbiddenException();
+    const row = await this.attempts.findOneBy({ id });
+    if (!row || !this.metadata(row, user, false, true).canDownload) throw new NotFoundException();
     const target = await this.submissions.findSubmissionById(row.targetSubmissionId);
     const problem = target && (await this.problems.findProblemById(target.problemId));
     if (!target || !(await this.checkContext(user, problem, target.contestId))) throw new NotFoundException();
     if (target.submitterId !== user.id && !(await this.canManage(user, target, problem))) throw new NotFoundException();
-    const files = [
-      ...(input ? [{ name: `hack-${id}.in`, data: row.input.toString("base64") }] : []),
-      ...(output ? [{ name: `hack-${id}.out`, data: row.output.toString("base64") }] : [])
-    ];
-    if (!files.length) throw new BadRequestException();
-    if (await this.problems.userHasPermission(user, problem, ProblemPermissionType.Modify)) return { files };
-    const quota = await this.quota.consume(`user:${user.id}`, files.length);
-    return quota.allowed
-      ? { files, remaining: quota.remaining }
-      : { files: [], remaining: quota.remaining, error: "DAILY_DOWNLOAD_LIMIT_EXCEEDED" };
+    return { row, exempt: await this.problems.userHasPermission(user, problem, ProblemPermissionType.Modify) };
+  }
+
+  async download(user: UserEntity, id: number, input: boolean, output: boolean) {
+    const count = Number(input) + Number(output);
+    if (!count) throw new BadRequestException();
+    const { row, exempt } = await this.downloadableAttempt(user, id);
+    const kinds: Array<"input" | "output"> = [];
+    if (input) kinds.push("input");
+    if (output) kinds.push("output");
+    const files = await Promise.all(
+      kinds.map(async kind => ({
+        name: `hack-${id}.${kind === "input" ? "in" : "out"}`,
+        data: (await this.extraTests.openAttemptFile(row, kind).then(buffer)).toString("base64")
+      }))
+    );
+    const quota = exempt ? undefined : await this.quota.consume(`user:${user.id}`, count);
+    if (quota && !quota.allowed)
+      return { files: [], remaining: quota.remaining, error: "DAILY_DOWNLOAD_LIMIT_EXCEEDED" };
+    return { files, remaining: quota?.remaining };
+  }
+
+  async downloadFile(user: UserEntity, id: number, kind: "input" | "output", own = false) {
+    if (!user) throw new ForbiddenException();
+    if (own) {
+      const row = await this.attempts.findOneBy({ id, challengerId: user.id });
+      if (!row || kind !== "input" || !this.metadata(row, user, false).hasInput) throw new NotFoundException();
+      return { stream: await this.extraTests.openAttemptFile(row, kind) };
+    }
+    const { row, exempt } = await this.downloadableAttempt(user, id);
+    const stream = await this.extraTests.openAttemptFile(row, kind);
+    try {
+      const quota = exempt ? undefined : await this.quota.consume(`user:${user.id}`, 1);
+      if (quota && !quota.allowed) throw new ConflictException("HACK_DOWNLOAD_LIMIT");
+      return { stream, remaining: quota?.remaining };
+    } catch (error) {
+      stream.destroy();
+      throw error;
+    }
+  }
+
+  async downloadExtraTestFile(user: UserEntity, problemId: number, id: number, kind: "input" | "output") {
+    await this.getProfile(user, problemId);
+    return await this.extraTests.openExtraTestFile(id, kind, problemId);
+  }
+
+  private async discardObject(key: string) {
+    try {
+      await this.files.deleteHackFile(key);
+    } catch {
+      logger.warn("Hack object cleanup will retry");
+    }
   }
 
   private async maintain() {
@@ -793,9 +938,37 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       )
     );
     await this.contests.finalizeDueOfficialRanklists();
+    await this.clearUnsuccessfulObjects();
     if (+now < this.nextCleanupAt) return;
     this.nextCleanupAt = +now + 5 * 60 * 1000;
-    await this.locks.lock("HackMaterialCleanup", () => this.cleanMaterials(now));
+    await this.locks.lock("HackMaterialCleanup", async () => {
+      await this.cleanMaterials(now);
+      await this.clearOrphanObjects(now);
+    });
+  }
+
+  private async clearUnsuccessfulObjects() {
+    const rows = await this.attempts.find({ where: { state: In(unsuccessful), inputObject: MoreThan("") }, take: 20 });
+    await Promise.all(
+      rows.map(async row => {
+        await this.files.deleteHackFile(row.inputObject);
+        await this.attempts.update({ id: row.id, inputObject: row.inputObject }, { inputObject: null, snapshot: null });
+      })
+    );
+  }
+
+  private async clearOrphanObjects(now: Date) {
+    const objects = this.files.listHackFiles();
+    for await (const file of objects) {
+      if (
+        !file.name?.startsWith(HACK_OBJECT_PREFIX) ||
+        !file.lastModified ||
+        +file.lastModified >= +now - 60 * 60 * 1000
+      )
+        continue;
+      const inUse = await this.attempts.countBy([{ inputObject: file.name }, { outputObject: file.name }]); // eslint-disable-line no-await-in-loop
+      if (!inUse) await this.discardObject(file.name); // eslint-disable-line no-await-in-loop
+    }
   }
 
   private async cleanMaterials(now: Date) {
@@ -810,15 +983,35 @@ export class HackService implements OnModuleInit, OnModuleDestroy, HackDispatche
       })
       .andWhere("extraTestCaseId IS NULL")
       .execute();
-    await this.attempts
-      .createQueryBuilder()
-      .update()
-      .set({ input: null, output: null, snapshot: null })
-      .where("input IS NOT NULL AND ((finishedAt < :cutoff AND state IN (:...states)) OR revokedAt < :cutoff)", {
-        cutoff,
-        states: [HackState.Failed, HackState.InvalidInput, HackState.Obsolete, HackState.JudgeError, HackState.Canceled]
+    const expired = this.attempts
+      .createQueryBuilder("hack_attempt")
+      .where(
+        "(input IS NOT NULL OR inputObject IS NOT NULL OR outputObject IS NOT NULL) AND ((finishedAt < :cutoff AND state IN (:...states)) OR revokedAt < :cutoff)",
+        {
+          cutoff,
+          states: unsuccessful
+        }
+      )
+      .andWhere(
+        "NOT EXISTS (SELECT 1 FROM problem_extra_test extra WHERE extra.sourceHackId = hack_attempt.id AND (extra.removedAt IS NULL OR extra.removedAt >= :cutoff))"
+      );
+    const legacyKeys =
+      "((inputObject IS NOT NULL AND inputObject NOT LIKE :prefix) OR (outputObject IS NOT NULL AND outputObject NOT LIKE :prefix))";
+    const prefix = `${HACK_OBJECT_PREFIX}%`;
+    const legacy = await expired.clone().andWhere(legacyKeys, { prefix }).orderBy("hack_attempt.id").take(20).getMany();
+    const cleared = { input: null, output: null, snapshot: null, inputObject: null, outputObject: null };
+    await Promise.all(
+      legacy.map(async row => {
+        const keys = [row.inputObject, row.outputObject].filter(key => key && !key.startsWith(HACK_OBJECT_PREFIX));
+        try {
+          await Promise.all(keys.map(key => this.files.deleteHackFile(key)));
+          await expired.clone().update().set(cleared).andWhere("id = :id", { id: row.id }).execute();
+        } catch {
+          logger.warn("Legacy Hack object cleanup will retry");
+        }
       })
-      .execute();
+    );
+    await expired.update().set(cleared).andWhere(`NOT ${legacyKeys}`, { prefix }).execute();
   }
 
   private async lockAcceptedCount<T>(submission: SubmissionEntity, callback: () => Promise<T>): Promise<T> {

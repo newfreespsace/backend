@@ -87,6 +87,17 @@ export class HackAttemptEntity {
   @Column({ type: "mediumblob", nullable: true, select: false })
   output: Buffer;
 
+  @Column({ type: "varchar", length: 36, nullable: true })
+  @Index()
+  inputObject: string;
+
+  @Column({ default: false })
+  inputFile: boolean;
+
+  @Column({ type: "varchar", length: 36, nullable: true })
+  @Index()
+  outputObject: string;
+
   @Column({ type: "enum", enum: HackState })
   state: HackState;
 

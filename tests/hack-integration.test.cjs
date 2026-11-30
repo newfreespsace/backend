@@ -14,6 +14,7 @@ test("Hack writes keep inputs, solutions and review notes out of request reports
   for (const route of ["create", "saveProfile", "revoke", "removeExtraTest"]) {
     assert.equal(redactRequestBody(body, "/api/hack/" + route), "[REDACTED]");
   }
+  assert.equal(redactRequestBody(body, "/api/hack/upload/12"), "[REDACTED]");
   assert.deepEqual(redactRequestBody({ id: 5 }, "/api/hack/history"), { id: 5 });
 });
 
@@ -38,6 +39,7 @@ test(
     const { FileEntity } = require("../dist/file/file.entity");
     const { FileService } = require("../dist/file/file.service");
     const { HackAttemptEntity } = require("../dist/hack/hack.entity");
+    const { HackService } = require("../dist/hack/hack.service");
     const { JudgeClientEntity } = require("../dist/judge/judge-client.entity");
     const { JudgeGateway } = require("../dist/judge/judge.gateway");
     const { LocalizedContentEntity } = require("../dist/localized-content/localized-content.entity");
@@ -86,6 +88,8 @@ test(
       await app.listen(0, "127.0.0.1");
       const endpoint = await app.getUrl();
       const db = app.get(DataSource);
+      const fileService = app.get(FileService);
+      const hackService = app.get(HackService);
       const seed = Date.now().toString(36);
       const users = db.getRepository(UserEntity);
       const givenUser = (suffix, isAdmin = false, acceptedProblemCount = 0, rating = 0) =>
@@ -122,6 +126,17 @@ test(
         });
         return [response.status, await response.json()];
       };
+      const upload = async (id, body, token = managerToken) => {
+        const response = await fetch(`${endpoint}/api/hack/upload/${id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", Authorization: "Bearer " + token },
+          body
+        });
+        return [response.status, await response.json()];
+      };
+      const getFile = (route, token = managerToken) => fetch(`${endpoint}/api/hack/${route}`, {
+        headers: { Authorization: "Bearer " + token }
+      });
       const successfulHackCount = async () => {
         const [status, result] = await post(
           "user/getUserList",
@@ -405,6 +420,30 @@ test(
       assert.equal(download.remaining, isolatedConfig.resourceLimit.problemTestdataDailyDownloadFiles - 3);
       assert.equal((await post("hack/history", { id: target.id }, authorToken))[1][0].challengerId, undefined);
 
+      const rowRepo = db.getRepository(HackAttemptEntity);
+      const storage = isolatedConfig.services.minio;
+      const legacyBucket = storage.hackBucket ?? `${storage.bucket}-hack`;
+      const minio = fileService.minioClient;
+      if (!(await minio.bucketExists(legacyBucket))) await minio.makeBucket(legacyBucket);
+      const legacyInput = require("node:crypto").randomUUID();
+      const legacyOutput = require("node:crypto").randomUUID();
+      await minio.putObject(legacyBucket, legacyInput, Buffer.from(preservedInput));
+      await minio.putObject(legacyBucket, legacyOutput, Buffer.from("16\n"));
+      await rowRepo.update(created.id, {
+        inputObject: null,
+        outputObject: null,
+        input: Buffer.from(preservedInput),
+        output: Buffer.from("16\n")
+      });
+      assert.equal(await (await getFile(`file/${created.id}/input`)).text(), preservedInput);
+      await rowRepo.update(created.id, {
+        inputObject: legacyInput,
+        outputObject: legacyOutput,
+        input: null,
+        output: null
+      });
+      assert.equal(await (await getFile(`file/${created.id}/input`)).text(), preservedInput);
+
       const playerRows = db.getRepository(ContestPlayerEntity);
       for (let i = 0; i < 20 && !(await playerRows.countBy({ contestId: contest.id, userId: author.id })); i++) {
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -629,11 +668,27 @@ test(
         problemId: extraProblem.id,
         enabled: true,
         extraTestsEnabled: true,
-        inputLimit: 1048576,
+        inputLimit: 64 * 1024 * 1024,
         validator: program,
         reference: program
       };
       assert.equal((await post("hack/saveProfile", profile, managerToken))[0], 201);
+      assert.equal((await post("hack/saveProfile", { ...profile, inputLimit: profile.inputLimit + 1 }, managerToken))[0], 400);
+      assert.equal((await upload(oldGood.id, Buffer.from([0xff])))[0], 400);
+      const bigInput = Buffer.alloc(profile.inputLimit, 0x30);
+      const [bigStatus, bigHack] = await upload(oldGood.id, bigInput);
+      assert.equal(bigStatus, 201, JSON.stringify(bigHack));
+      const bigObject = (await rowRepo.findOneByOrFail({ id: bigHack.id })).inputObject;
+      assert.match(bigObject, /^hack\//);
+      assert.equal((await minio.statObject(storage.bucket, bigObject)).size, bigInput.length);
+      const bigTask = await rpc("claimHack", 1);
+      assert.equal(bigTask.input.length, bigInput.length);
+      assert.equal(Buffer.compare(bigTask.input, bigInput), 0);
+      assert.equal(await rpc("finishHack", { taskId: bigTask.taskId, report: { outcome: "Failed", output: Buffer.from("0\n") } }), true);
+      assert.equal((await getFile(`file/${bigHack.id}/input?own=true`)).status, 404);
+      assert.equal((await post("hack/download", { id: bigHack.id, input: true, output: true }, managerToken))[0], 404);
+      await waitFor(async () => (await rowRepo.findOneByOrFail({ id: bigHack.id })).inputObject === null);
+      await assert.rejects(app.get(FileService).getHackFile(bigObject));
       assert.equal((await post("hack/extraTests", { problemId: extraProblem.id }, authorToken))[0], 403);
       const activeTests = async () => {
         const [status, response] = await post("hack/extraTests", { problemId: extraProblem.id }, managerToken);
@@ -644,13 +699,42 @@ test(
         const result = await submissionRepo.findOneByOrFail({ id: submission.id });
         assert.deepEqual([result.status, result.score], [status, score]);
       };
-      const submittedHack = await startHack(source);
-      const extraHack = await rpc("claimHack", 1);
+      const [uploadStatus, submittedHack] = await upload(source.id, Buffer.from("16\n"));
+      assert.equal(uploadStatus, 201, JSON.stringify(submittedHack));
+      let extraHack = await rpc("claimHack", 1);
+      const failPut = t.mock.method(app.get(FileService), "putHackFile", async () => {
+        throw new Error("fixture object store outage");
+      });
+      try {
+        await finishHack(extraHack);
+      } finally {
+        failPut.mock.restore();
+      }
+      await check(source, "Accepted", 100);
+      assert.deepEqual((await activeTests()).tests, []);
+      extraHack = await rpc("claimHack", 1);
       await finishHack(extraHack);
       await finishHack(extraHack);
+      const publishedMaterials = await rowRepo.findOneByOrFail({ id: submittedHack.id });
+      assert.match(publishedMaterials.inputObject, /^hack\//);
+      assert.match(publishedMaterials.outputObject, /^hack\//);
+      const ordinaryOrphan = require("node:crypto").randomUUID();
+      await fileService.uploadFile(ordinaryOrphan, Buffer.from("ordinary data"));
+      const hackOrphan = await fileService.putHackFile(Buffer.from("unreleased hack"));
+      await hackService.clearOrphanObjects(new Date(Date.now() + 2 * 60 * 60 * 1000));
+      await assert.rejects(minio.statObject(storage.bucket, hackOrphan));
+      assert.ok(await fileService.fileExistsInMinio(ordinaryOrphan));
+      await fileService.runMaintainceTasks();
+      assert.equal(await fileService.fileExistsInMinio(ordinaryOrphan), false);
+      assert.equal((await minio.statObject(storage.bucket, publishedMaterials.inputObject)).size, 3);
+      assert.equal((await minio.statObject(storage.bucket, publishedMaterials.outputObject)).size, 3);
       const { tests } = await activeTests();
-      assert.deepEqual(tests, [{ id: tests[0]?.id, sourceHackId: submittedHack.id, active: true }]);
+      assert.deepEqual(tests, [{ id: tests[0]?.id, sourceHackId: submittedHack.id, sourceSubmissionId: source.id, active: true }]);
       const [published] = tests;
+      const lookup = `extraTestFile/${extraProblem.id}/${published.id}`;
+      assert.equal((await getFile(`${lookup}/input`, authorToken)).status, 403);
+      assert.equal(await (await getFile(`${lookup}/input`)).text(), "16\n");
+      assert.equal(await (await getFile(`${lookup}/output`)).text(), "16\n");
       assert.equal(await rpc("getExtraTest", { id: published.id, taskId: extraHack.taskId }), false);
       await check(source, "PartiallyCorrect", 97);
       await check(oldBad, "Accepted", 100);
@@ -822,6 +906,14 @@ test(
       }
       assert.deepEqual((await activeTests()).tests, []);
       assert.ok((await post("hack/history", { id: source.id }, managerToken))[1][0].revokedAt);
+
+      await rowRepo.update(created.id, { revokedAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000) });
+      await hackService.cleanMaterials(new Date());
+      const expiredLegacy = await rowRepo.findOneByOrFail({ id: created.id });
+      assert.equal(expiredLegacy.inputObject, null);
+      assert.equal(expiredLegacy.outputObject, null);
+      await assert.rejects(minio.statObject(legacyBucket, legacyInput));
+      await assert.rejects(minio.statObject(legacyBucket, legacyOutput));
     } finally {
       try {
         if (socket?.connected) {

@@ -111,6 +111,11 @@ class ServicesConfigMinio {
   readonly bucket: string;
 
   @IsOptional()
+  @IsString()
+  // Read and expire objects written by the previous separate-bucket implementation.
+  readonly hackBucket?: string;
+
+  @IsOptional()
   @IsBoolean()
   readonly pathStyle: boolean;
 }

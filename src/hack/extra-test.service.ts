@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from "crypto";
+import { Readable } from "stream";
+import { buffer } from "stream/consumers";
 
 import { Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager, IsNull } from "typeorm";
+import { DataSource, EntityManager, In, IsNull } from "typeorm";
 
 import { JudgeQueueService, JudgeTask, JudgeTaskPriorityType, JudgeTaskType } from "@/judge/judge-queue.service";
+import { FileService } from "@/file/file.service";
 import { logger } from "@/logger";
 import { ProblemEntity } from "@/problem/problem.entity";
 import { ProblemService } from "@/problem/problem.service";
@@ -57,7 +60,8 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
     private readonly problems: ProblemService,
     private readonly submissions: SubmissionService,
     private readonly locks: LockService,
-    private readonly queue: JudgeQueueService
+    private readonly queue: JudgeQueueService,
+    private readonly files: FileService
   ) {}
 
   onModuleInit() {
@@ -167,8 +171,6 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
       test = await manager.save(ExtraTestEntity, {
         ...key,
         sourceHackId: row.id,
-        input: row.input,
-        output: row.output,
         removedAt: null
       });
       batch = await this.resetBatch(manager, problem.id, configHash, batch);
@@ -186,10 +188,17 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
       .where("test.problemId = :problemId AND test.removedAt IS NULL", { problemId });
     if (before) query.andWhere("test.id < :before", { before });
     const batch = await this.batches().findOneBy({ problemId });
+    const tests = await query.orderBy("test.id", "DESC").take(25).getMany();
+    const sources = await this.db.getRepository(HackAttemptEntity).find({
+      where: { id: In(tests.map(test => test.sourceHackId)) },
+      select: ["id", "targetSubmissionId"]
+    });
+    const sourceSubmissions = new Map(sources.map(source => [source.id, source.targetSubmissionId]));
     return {
-      tests: (await query.orderBy("test.id", "DESC").take(25).getMany()).map(test => ({
+      tests: tests.map(test => ({
         id: test.id,
         sourceHackId: test.sourceHackId,
+        sourceSubmissionId: sourceSubmissions.get(test.sourceHackId),
         active: test.configHash === batch?.configHash
       })),
       rejudging: !!batch && batch.cursor < batch.lastSubmissionId,
@@ -267,14 +276,55 @@ export class ExtraTestService implements ExtraTestDispatcher, OnModuleInit, OnMo
     });
   }
 
-  async getCase(id: number) {
-    return await this.db
-      .getRepository(ExtraTestEntity)
-      .createQueryBuilder("test")
-      .select(["test.id", "test.input", "test.output"])
-      .where("test.id = :id", { id })
-      .andWhere("test.input IS NOT NULL")
+  async openAttemptFile(row: HackAttemptEntity, kind: "input" | "output") {
+    const key = kind === "input" ? row.inputObject : row.outputObject;
+    if (key) return await this.files.getHackFile(key);
+    const legacy =
+      row[kind] ??
+      (
+        await this.db
+          .getRepository(HackAttemptEntity)
+          .createQueryBuilder("hack")
+          .addSelect(`hack.${kind}`)
+          .where("hack.id = :id", { id: row.id })
+          .getOne()
+      )?.[kind];
+    if (!legacy) throw new NotFoundException();
+    return Readable.from([legacy]);
+  }
+
+  private extraTestQuery(id: number) {
+    return this.db.getRepository(ExtraTestEntity).createQueryBuilder("test").where("test.id = :id", { id });
+  }
+
+  async openExtraTestFile(id: number, kind: "input" | "output", problemId: number) {
+    const test = await this.extraTestQuery(id)
+      .addSelect(`test.${kind}`)
+      .andWhere("test.problemId = :problemId AND test.removedAt IS NULL", { problemId })
       .getOne();
+    if (!test) throw new NotFoundException();
+    if (test[kind]) return Readable.from([test[kind]]);
+    const row = await this.db.getRepository(HackAttemptEntity).findOneBy({ id: test.sourceHackId });
+    if (!row) throw new NotFoundException();
+    return await this.openAttemptFile(row, kind);
+  }
+
+  async getCase(id: number) {
+    const test = await this.extraTestQuery(id).addSelect(["test.input", "test.output"]).getOne();
+    if (!test) return null;
+    if (test.input && test.output) return { input: test.input, output: test.output };
+    const source = await this.db.getRepository(HackAttemptEntity).findOneBy({ id: test.sourceHackId });
+    if (!source) return null;
+    try {
+      const [input, output] = await Promise.all([
+        this.openAttemptFile(source, "input").then(buffer),
+        this.openAttemptFile(source, "output").then(buffer)
+      ]);
+      return { input, output };
+    } catch {
+      logger.warn("Extra Test materials could not be loaded for judging.");
+      return null;
+    }
   }
 
   async cleanRemoved(cutoff: Date) {

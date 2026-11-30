@@ -1,7 +1,22 @@
-import { Body, Controller, Post } from "@nestjs/common";
-import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Header,
+  Param,
+  ParseEnumPipe,
+  ParseIntPipe,
+  Post,
+  Query,
+  Req,
+  Res,
+  StreamableFile
+} from "@nestjs/common";
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiTags } from "@nestjs/swagger";
 
 import { Type } from "class-transformer";
+import type { Request, Response } from "express"; // eslint-disable-line import/no-extraneous-dependencies
 import {
   IsBoolean,
   IsEnum,
@@ -21,7 +36,12 @@ import { CurrentUser } from "@/common/user.decorator";
 import { UserEntity } from "@/user/user.entity";
 
 import { HackService } from "./hack.service";
-import { HACK_INPUT_MAX } from "./hack.types";
+import { HACK_INPUT_MAX, HACK_TEXT_MAX } from "./hack.types";
+
+enum HackFileKind {
+  Input = "input",
+  Output = "output"
+}
 
 class IdDto {
   @IsInt()
@@ -61,7 +81,7 @@ class TargetDto extends IdDto {
 
 class CreateDto extends IdDto {
   @IsString()
-  @MaxLength(HACK_INPUT_MAX)
+  @MaxLength(HACK_TEXT_MAX)
   input: string;
 }
 
@@ -169,6 +189,14 @@ export class HackController {
     return await this.hack.create(user, request.id, request.input);
   }
 
+  @Post("upload/:id")
+  @ApiConsumes("application/octet-stream")
+  @ApiBody({ schema: { type: "string", format: "binary" } })
+  async upload(@CurrentUser() user: UserEntity, @Param("id", ParseIntPipe) id: number, @Req() request: Request) {
+    if (!request.is("application/octet-stream")) throw new BadRequestException("HACK_INPUT_INVALID");
+    return await this.hack.createFromFile(user, id, request, request.headers["content-length"]);
+  }
+
   @Post("history")
   async history(@CurrentUser() user: UserEntity, @Body() request: HistoryDto) {
     return await this.hack.targetHistory(user, request.id, request.before);
@@ -182,6 +210,38 @@ export class HackController {
   @Post("download")
   async download(@CurrentUser() user: UserEntity, @Body() request: DownloadDto) {
     return await this.hack.download(user, request.id, request.input, request.output);
+  }
+
+  @Get("file/:id/:kind")
+  @Header("Cache-Control", "private, no-store")
+  async file(
+    @CurrentUser() user: UserEntity,
+    @Param("id", ParseIntPipe) id: number,
+    @Param("kind", new ParseEnumPipe(HackFileKind)) kind: HackFileKind,
+    @Query("own") own: string,
+    @Res({ passthrough: true }) response: Response
+  ) {
+    const { stream, remaining } = await this.hack.downloadFile(user, id, kind, own === "true");
+    if (remaining != null) {
+      response.setHeader("X-Hack-Download-Remaining", remaining);
+      response.setHeader("Access-Control-Expose-Headers", "X-Hack-Download-Remaining");
+    }
+    return new StreamableFile(stream, {
+      disposition: `attachment; filename="hack-${id}.${kind === HackFileKind.Input ? "in" : "out"}"`
+    });
+  }
+
+  @Get("extraTestFile/:problemId/:id/:kind")
+  @Header("Cache-Control", "private, no-store")
+  async extraTestFile(
+    @CurrentUser() user: UserEntity,
+    @Param("problemId", ParseIntPipe) problemId: number,
+    @Param("id", ParseIntPipe) id: number,
+    @Param("kind", new ParseEnumPipe(HackFileKind)) kind: HackFileKind
+  ) {
+    return new StreamableFile(await this.hack.downloadExtraTestFile(user, problemId, id, kind), {
+      disposition: `attachment; filename="extra-${id}.${kind === HackFileKind.Input ? "in" : "out"}"`
+    });
   }
 
   @Post("cancel")

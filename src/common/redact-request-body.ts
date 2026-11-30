@@ -4,7 +4,8 @@ function isSensitiveField(key: string): boolean {
 
 /** Make a logging-only copy. Never mutate credentials used by the controller. */
 export function redactRequestBody(body: unknown, path?: string): unknown {
-  if (/^\/api\/hack\/(?:create|saveProfile|revoke|removeExtraTest)\/?$/.test(path ?? "")) return "[REDACTED]";
+  if (/^\/api\/hack\/(?:create|upload\/[^/]+|saveProfile|revoke|removeExtraTest)\/?$/.test(path ?? ""))
+    return "[REDACTED]";
   if (Array.isArray(body)) return body.map(value => redactRequestBody(value));
   if (!body || typeof body !== "object") return body;
   return Object.fromEntries(
