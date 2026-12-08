@@ -60,6 +60,9 @@ export class ContestEntity {
   @Index()
   groupId: number;
 
+  @Column({ type: "json", nullable: true })
+  groupIds: number[] | null;
+
   @ManyToOne(() => UserEntity)
   @JoinColumn()
   holder: Promise<UserEntity>;

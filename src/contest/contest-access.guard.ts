@@ -30,6 +30,7 @@ export class ContestAccessGuard implements CanActivate {
     if (path === "file/download") return true;
 
     if (path === "contest/queryContests") return true;
+    if (path === "contest/saveContestParticipation") return true;
 
     if (
       path === "contest/getContest" ||

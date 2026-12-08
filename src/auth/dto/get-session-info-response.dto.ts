@@ -31,6 +31,9 @@ export class GetSessionInfoResponseDto {
   @ApiProperty({ type: [ContestMetaDto] })
   activeGroupContests?: ContestMetaDto[];
 
+  @ApiProperty({ required: false })
+  contestRestrictionRefreshAfterMs?: number;
+
   @ApiProperty()
   serverPreference: PreferenceConfig;
 

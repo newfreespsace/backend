@@ -1,7 +1,7 @@
 import { ForbiddenException, Inject, Injectable, NotFoundException, forwardRef } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
-import { In, Not, Repository } from "typeorm";
+import { In, IsNull, LessThanOrEqual, MoreThan, Not, Repository } from "typeorm";
 
 import { Locale } from "@/common/locale.type";
 import { removeProblemTitlePrefix } from "@/common/problem-title";
@@ -16,6 +16,12 @@ import { UserPrivilegeService, UserPrivilegeType } from "@/user/user-privilege.s
 import { UserService } from "@/user/user.service";
 
 import { ContestEntity, ContestType } from "./contest.entity";
+import { ContestParticipantEntity } from "./contest-participant.entity";
+import {
+  ContestParticipationAction,
+  ContestParticipationError,
+  SaveContestParticipationRequestDto
+} from "./dto/save-contest-participation.dto";
 import { ContestSubmissionState } from "./contest-submission-state.enum";
 import { ContestPlayerEntity, ContestPlayerScoreDetail, ContestRanklistScope } from "./contest-player.entity";
 
@@ -32,6 +38,7 @@ import {
 } from "./dto";
 
 export enum ContestPermissionType {
+  ViewAnnouncement = "ViewAnnouncement",
   View = "View",
   Manage = "Manage",
   Create = "Create",
@@ -42,6 +49,12 @@ export enum ContestPermissionType {
 export const POST_CONTEST_SUBMISSION_DELAY_MS = 10 * 60 * 1000;
 export const OFFICIAL_RANKLIST_REVIEW_SECONDS = 2 * 60 * 60;
 const NON_RANKED_STATUSES = [SubmissionStatus.Pending, SubmissionStatus.Canceled];
+
+export interface RegisteredContestSubmissionScope {
+  userId: number;
+  accessible: number[];
+  monitored: number[];
+}
 
 @Injectable()
 export class ContestService {
@@ -59,7 +72,9 @@ export class ContestService {
     @Inject(forwardRef(() => UserPrivilegeService))
     private readonly userPrivilegeService: UserPrivilegeService,
     @Inject(forwardRef(() => GroupService))
-    private readonly groupService: GroupService
+    private readonly groupService: GroupService,
+    @InjectRepository(ContestParticipantEntity)
+    private readonly participantRepository: Repository<ContestParticipantEntity>
   ) {}
 
   async findContestById(contestId: number): Promise<ContestEntity> {
@@ -80,6 +95,30 @@ export class ContestService {
     const manageContest = await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ManageProblem);
     const manage =
       !!user && (user.isAdmin || manageContest || contest.holderId === user.id || contest.adminIds.includes(user.id));
+    if (type === ContestPermissionType.Manage) return manage;
+
+    if (contest.groupIds) {
+      const proctor = await this.isContestProctor(user, contest);
+      const registration = await this.getRegistration(user, contest);
+      const ended = this.isEnded(contest);
+      const participant = !!registration && (ended || !registration.withdrawnAt);
+      const view = manage || (contest.isPublic && (proctor || participant));
+      switch (type) {
+        case ContestPermissionType.ViewAnnouncement:
+          return view || (contest.isPublic && !ended && (await this.isInContestGroup(user, contest)));
+        case ContestPermissionType.View:
+          return view;
+        case ContestPermissionType.ViewRanklist:
+          return (
+            view && (manage || ended || (this.isRunning(contest) && (proctor || contest.type === ContestType.ACM)))
+          );
+        case ContestPermissionType.ViewStatistics:
+          return view && (manage || ended || (proctor && this.isRunning(contest)) || !contest.hideStatistics);
+        default:
+          return false;
+      }
+    }
+
     const view = await this.canViewContest(user, contest, manage);
     const groupAdmin =
       (type === ContestPermissionType.ViewRanklist || type === ContestPermissionType.ViewStatistics) &&
@@ -88,10 +127,9 @@ export class ContestService {
       (await this.groupService.isGroupAdmin(user.id, contest.groupId));
 
     switch (type) {
+      case ContestPermissionType.ViewAnnouncement:
       case ContestPermissionType.View:
         return view;
-      case ContestPermissionType.Manage:
-        return manage;
       case ContestPermissionType.ViewRanklist:
         return (
           view &&
@@ -112,6 +150,7 @@ export class ContestService {
 
   async shouldHideNoiResult(user: UserEntity, contest: ContestEntity): Promise<boolean> {
     if (contest.type !== ContestType.NOI || !this.isRunning(contest)) return false;
+    if (contest.groupIds) return !(await this.canViewAllContestSubmissions(user, contest));
     if (user && contest.groupId && (await this.groupService.isGroupAdmin(user.id, contest.groupId))) return false;
     return !(await this.userHasPermission(user, contest, ContestPermissionType.Manage));
   }
@@ -121,6 +160,144 @@ export class ContestService {
     if (!contest.isPublic) return false;
     if (!contest.groupId) return true;
     return !!user && !!(await this.groupService.findGroupMembership(user.id, contest.groupId));
+  }
+
+  private async isInContestGroup(user: UserEntity, contest: ContestEntity): Promise<boolean> {
+    if (!user) return false;
+    const groupIds = await this.groupService.getGroupIdsByUserId(user.id);
+    return contest.groupIds.some(id => groupIds.includes(id));
+  }
+
+  async isContestProctor(user: UserEntity, contest: ContestEntity): Promise<boolean> {
+    if (!user || !contest.groupIds || !contest.isPublic) return false;
+    const groupIds = await this.groupService.getAdminGroupIdsByUserId(user.id);
+    return contest.groupIds.some(id => groupIds.includes(id));
+  }
+
+  async canViewAllContestSubmissions(user: UserEntity, contest: ContestEntity): Promise<boolean> {
+    return (
+      !!contest.groupIds &&
+      ((await this.userHasPermission(user, contest, ContestPermissionType.Manage)) ||
+        (await this.isContestProctor(user, contest)))
+    );
+  }
+
+  async getRegistration(user: UserEntity, contest: ContestEntity): Promise<ContestParticipantEntity | null> {
+    if (!user || !contest.groupIds) return null;
+    return await this.participantRepository.findOneBy({ contestId: contest.id, userId: user.id });
+  }
+
+  async canRegister(user: UserEntity, contest: ContestEntity, now = new Date()): Promise<boolean> {
+    return (
+      !!user &&
+      !!contest.groupIds &&
+      contest.isPublic &&
+      !this.isEnded(contest, now) &&
+      !(await this.canViewAllContestSubmissions(user, contest)) &&
+      (await this.isInContestGroup(user, contest))
+    );
+  }
+
+  async canSubmitInContest(
+    user: UserEntity,
+    contest: ContestEntity,
+    phase: ContestSubmissionPhase | null,
+    submittedAt = new Date()
+  ): Promise<boolean> {
+    if (!phase) return false;
+    if (!contest.groupIds) return await this.userHasPermission(user, contest, ContestPermissionType.View);
+    if (!contest.isPublic || (await this.canViewAllContestSubmissions(user, contest))) return false;
+    const registration = await this.getRegistration(user, contest);
+    return (
+      !!registration &&
+      registration.joinedAt <= submittedAt &&
+      (phase === ContestSubmissionPhase.PostContest ||
+        !registration.withdrawnAt ||
+        submittedAt < registration.withdrawnAt)
+    );
+  }
+
+  async saveParticipation(
+    user: UserEntity,
+    request: SaveContestParticipationRequestDto
+  ): Promise<ContestParticipationError | undefined> {
+    const { Join, Cancel } = ContestParticipationAction;
+    const { NO_SUCH_CONTEST, PERMISSION_DENIED, REGISTRATION_CLOSED, SCHEDULE_CONFLICT, NOT_REGISTERED } =
+      ContestParticipationError;
+    if (!user) return PERMISSION_DENIED;
+
+    return await this.contestRepository.manager.transaction("READ COMMITTED", async manager => {
+      const contest = await manager.findOne(ContestEntity, {
+        where: { id: request.contestId },
+        lock: { mode: "pessimistic_write" }
+      });
+      if (!contest) return NO_SUCH_CONTEST;
+      if (!contest.groupIds) return PERMISSION_DENIED;
+      const selfService = request.action === Join || request.action === Cancel;
+      const userId = selfService ? user.id : request.userId;
+      if (!userId || (selfService && request.userId != null && request.userId !== user.id)) return PERMISSION_DENIED;
+      if (!selfService && !(await this.userHasPermission(user, contest, ContestPermissionType.Manage)))
+        return PERMISSION_DENIED;
+
+      // Serialize registrations for the same user, including requests for different contests.
+      if (!(await manager.findOne(UserEntity, { where: { id: userId }, lock: { mode: "pessimistic_write" } })))
+        return NOT_REGISTERED;
+      const participants = manager.getRepository(ContestParticipantEntity);
+      const key = { contestId: contest.id, userId };
+      const registration = await participants.findOneBy(key);
+      const now = new Date();
+
+      if (request.action === Join) {
+        if (registration?.withdrawnAt || this.isEnded(contest, now)) return REGISTRATION_CLOSED;
+        if (registration) return undefined;
+        if (!(await this.canRegister(user, contest, now))) return PERMISSION_DENIED;
+        const conflict = await participants
+          .createQueryBuilder("registration")
+          .innerJoin("registration.contest", "contest")
+          .where("registration.userId = :userId AND registration.withdrawnAt IS NULL", { userId })
+          .andWhere("contest.startTime < :endTime AND contest.endTime > :startTime", contest)
+          .getCount();
+        if (conflict) return SCHEDULE_CONFLICT;
+        await participants.insert({ ...key, joinedAt: now });
+        return undefined;
+      }
+
+      if (request.action === Cancel) {
+        if (now >= contest.startTime) return REGISTRATION_CLOSED;
+        if (registration) await participants.delete(key);
+        return undefined;
+      }
+
+      if (!registration) return NOT_REGISTERED;
+      if (registration.withdrawnAt) return undefined;
+      if (!this.isRunning(contest, now)) return REGISTRATION_CLOSED;
+      await participants.update(key, { withdrawnAt: now });
+      return undefined;
+    });
+  }
+
+  async getActiveParticipants(contest: ContestEntity): Promise<UserEntity[]> {
+    const records = await this.participantRepository.findBy({ contestId: contest.id, withdrawnAt: IsNull() });
+    return await this.userService.findUsersByExistingIds(records.map(record => record.userId));
+  }
+
+  async getRegisteredContestSubmissionScope(
+    user: UserEntity,
+    contests: ContestEntity[]
+  ): Promise<RegisteredContestSubmissionScope> {
+    const modern = contests.filter(contest => contest.groupIds);
+    const permissions = await Promise.all(
+      modern.map(async contest => ({
+        id: contest.id,
+        view: await this.userHasPermission(user, contest, ContestPermissionType.View),
+        monitor: await this.canViewAllContestSubmissions(user, contest)
+      }))
+    );
+    return {
+      userId: user.id,
+      accessible: permissions.filter(item => item.view).map(item => item.id),
+      monitored: permissions.filter(item => item.monitor).map(item => item.id)
+    };
   }
 
   async queryContests(
@@ -139,8 +316,16 @@ export class ContestService {
         id: "DESC"
       }
     });
+    const registrations =
+      user && all.some(contest => contest.groupIds) ? await this.participantRepository.findBy({ userId: user.id }) : [];
+    const registered = new Map(registrations.map(record => [record.contestId, record]));
+    const adminGroupIds =
+      user && all.some(contest => contest.groupIds) ? await this.groupService.getAdminGroupIdsByUserId(user.id) : [];
     const visible = all.filter(contest =>
-      nonpublic ? !contest.isPublic : canViewNonpublic || this.isVisibleInListSync(user, contest, groupIds)
+      nonpublic
+        ? !contest.isPublic
+        : canViewNonpublic ||
+          this.isVisibleInListSync(user, contest, groupIds, adminGroupIds, registered.get(contest.id))
     );
     return [visible.slice(skipCount, skipCount + takeCount), visible.length];
   }
@@ -180,28 +365,29 @@ export class ContestService {
     return !!user && (user.isAdmin || contest.holderId === user.id || contest.adminIds.includes(user.id));
   }
 
-  private isPrivilegedContestUserSync(user: UserEntity, contest: ContestEntity): boolean {
-    return !!user && (user.isAdmin || contest.holderId === user.id || contest.adminIds.includes(user.id));
-  }
-
-  async getActiveGroupContestsForUser(user: UserEntity): Promise<ContestEntity[]> {
+  async getActiveGroupContestsForUser(user: UserEntity, includeUpcoming = false): Promise<ContestEntity[]> {
     if (!user) return [];
     const groupIds = await this.groupService.getGroupIdsByUserId(user.id);
-    if (groupIds.length === 0) return [];
-
     const now = new Date();
-    return await this.contestRepository
-      .find({
-        where: {
-          groupId: In(groupIds),
-          isPublic: true
-        },
-        order: {
-          startTime: "ASC",
-          id: "ASC"
-        }
-      })
-      .then(contests => contests.filter(contest => this.isRunning(contest, now)));
+    const running = {
+      isPublic: true,
+      endTime: MoreThan(now),
+      ...(includeUpcoming ? {} : { startTime: LessThanOrEqual(now) })
+    };
+    const candidates = await this.contestRepository.find({
+      where: [
+        { ...running, groupIds: Not(IsNull()) },
+        ...(groupIds.length ? [{ ...running, groupId: In(groupIds), groupIds: IsNull() }] : [])
+      ],
+      order: { startTime: "ASC", id: "ASC" }
+    });
+    const registrations = candidates.some(contest => contest.groupIds)
+      ? await this.participantRepository.findBy({ userId: user.id, withdrawnAt: IsNull() })
+      : [];
+    const registered = new Set(registrations.map(record => record.contestId));
+    return candidates.filter(
+      contest => !contest.groupIds || registered.has(contest.id) || contest.groupIds.some(id => groupIds.includes(id))
+    );
   }
 
   async getContestAccessRestriction(user: UserEntity): Promise<ContestEntity[]> {
@@ -209,17 +395,54 @@ export class ContestService {
     if (user.isAdmin || (await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ManageProblem))) {
       return [];
     }
-    if ((await this.groupService.getAdminGroupIdsByUserId(user.id)).length > 0) return [];
-
-    const activeGroupContests = await this.getActiveGroupContestsForUser(user);
-    if (activeGroupContests.length === 0) return [];
-    if (activeGroupContests.some(contest => this.isPrivilegedContestUserSync(user, contest))) return [];
-    return activeGroupContests;
+    const active = await this.getActiveGroupContestsForUser(user);
+    return await this.getRestrictedContests(user, active);
   }
 
-  private isVisibleInListSync(user: UserEntity, contest: ContestEntity, groupIds: number[]): boolean {
+  async getContestRestrictionSchedule(user: UserEntity): Promise<{ active: ContestEntity[]; nextChangeAt?: Date }> {
+    if (user.isAdmin || (await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ManageProblem))) {
+      return { active: [] };
+    }
+    const now = new Date();
+    const candidates = await this.getActiveGroupContestsForUser(user, true);
+    const active = await this.getRestrictedContests(
+      user,
+      candidates.filter(contest => this.isRunning(contest, now))
+    );
+    const upcoming = await this.getRestrictedContests(
+      user,
+      candidates.filter(contest => contest.startTime > now)
+    );
+    const timestamps = [...active.map(contest => +contest.endTime), ...upcoming.map(contest => +contest.startTime)];
+    return { active, nextChangeAt: timestamps.length ? new Date(Math.min(...timestamps)) : undefined };
+  }
+
+  private async getRestrictedContests(user: UserEntity, active: ContestEntity[]): Promise<ContestEntity[]> {
+    if (!active.length) return [];
+    const adminGroups = await this.groupService.getAdminGroupIdsByUserId(user.id);
+    const legacyExempt =
+      adminGroups.length > 0 || active.some(contest => !contest.groupIds && this.isManagerSync(user, contest));
+    return active.filter(contest =>
+      contest.groupIds
+        ? !this.isManagerSync(user, contest) && !contest.groupIds.some(id => adminGroups.includes(id))
+        : !legacyExempt
+    );
+  }
+
+  private isVisibleInListSync(
+    user: UserEntity,
+    contest: ContestEntity,
+    groupIds: number[],
+    adminGroupIds: number[],
+    registration?: ContestParticipantEntity
+  ): boolean {
     if (this.isManagerSync(user, contest)) return true;
     if (!contest.isPublic) return false;
+    if (contest.groupIds) {
+      if (contest.groupIds.some(id => adminGroupIds.includes(id))) return true;
+      if (this.isEnded(contest)) return !!registration;
+      return (!!registration && !registration.withdrawnAt) || contest.groupIds.some(id => groupIds.includes(id));
+    }
     if (contest.groupId) return !!user && groupIds.includes(contest.groupId);
     return true;
   }
@@ -236,11 +459,21 @@ export class ContestService {
       isPublic: contest.isPublic,
       hideStatistics: contest.hideStatistics,
       groupId: contest.groupId,
+      groupIds: contest.groupIds ?? undefined,
       holderId: contest.holderId,
       problemIds: contest.problemIds,
       adminIds: contest.adminIds,
       rankingParams: contest.rankingParams || {}
     };
+  }
+
+  getContestListMeta(contest: ContestEntity): ContestMetaDto {
+    const meta = this.getContestMeta(contest);
+    if (contest.groupIds) {
+      meta.problemIds = [];
+      meta.rankingParams = {};
+    }
+    return meta;
   }
 
   isRunning(contest: ContestEntity, now = new Date()): boolean {
@@ -385,6 +618,7 @@ export class ContestService {
     | "GROUP_REQUIRED"
     | "NO_SUCH_GROUP"
     | "NO_SUCH_USER"
+    | "SCHEDULE_CONFLICT"
     | ContestEntity
   > {
     const contest = request.contestId ? await this.findContestById(request.contestId) : new ContestEntity();
@@ -412,9 +646,12 @@ export class ContestService {
     const admins = await this.userService.findUsersByExistingIds(uniqueAdminIds);
     if (admins.some(admin => !admin)) return "NO_SUCH_USER";
 
-    const groupId = Number(request.groupId);
-    if (!Number.isSafeInteger(groupId) || groupId <= 0) return "GROUP_REQUIRED";
-    if (!(await this.groupService.groupExists(groupId))) return "NO_SUCH_GROUP";
+    const usesRegistration = !!contest.groupIds || (!request.contestId && Array.isArray(request.groupIds));
+    const groupIds = [...new Set(request.groupIds ?? (request.groupId == null ? [] : [request.groupId]))];
+    if (!groupIds.length || groupIds.some(id => !Number.isSafeInteger(id) || id <= 0)) return "GROUP_REQUIRED";
+    if (!usesRegistration && groupIds.length !== 1) return "GROUP_REQUIRED";
+    const groupsExist = await Promise.all(groupIds.map(id => this.groupService.groupExists(id)));
+    if (groupsExist.some(exists => !exists)) return "NO_SUCH_GROUP";
 
     contest.title = request.title.trim();
     contest.subtitle = request.subtitle || "";
@@ -424,7 +661,8 @@ export class ContestService {
     contest.type = request.type;
     contest.isPublic = request.isPublic;
     contest.hideStatistics = request.hideStatistics;
-    contest.groupId = groupId;
+    contest.groupId = usesRegistration ? null : groupIds[0];
+    contest.groupIds = usesRegistration ? groupIds : null;
     contest.holderId = request.contestId ? contest.holderId : user.id;
     contest.problemIds = uniqueProblemIds;
     contest.adminIds = uniqueAdminIds;
@@ -436,6 +674,43 @@ export class ContestService {
 
     // A concurrent finalizer owns this field. Contest edits persist only the editable settings.
     contest.officialRanklist = undefined;
+    if (usesRegistration && request.contestId) {
+      return await this.contestRepository.manager.transaction("READ COMMITTED", async manager => {
+        const current = await manager.findOne(ContestEntity, {
+          where: { id: contest.id },
+          lock: { mode: "pessimistic_write" }
+        });
+        if (!current) return "NO_SUCH_CONTEST";
+        if (+current.startTime === +startTime && +current.endTime === +endTime)
+          return await manager.save(ContestEntity, contest);
+        const participants = manager.getRepository(ContestParticipantEntity);
+        const registrations = await participants.find({
+          where: { contestId: contest.id, withdrawnAt: IsNull() },
+          order: { userId: "ASC" }
+        });
+        const userIds = registrations.map(record => record.userId);
+        if (userIds.length) {
+          await manager
+            .createQueryBuilder(UserEntity, "user")
+            .where("user.id IN (:...userIds)", { userIds })
+            .orderBy("user.id", "ASC")
+            .setLock("pessimistic_write")
+            .getMany();
+          const conflict = await participants
+            .createQueryBuilder("registration")
+            .innerJoin("registration.contest", "other")
+            .where("registration.userId IN (:...userIds) AND registration.withdrawnAt IS NULL", { userIds })
+            .andWhere("other.id <> :contestId AND other.startTime < :endTime AND other.endTime > :startTime", {
+              contestId: contest.id,
+              startTime,
+              endTime
+            })
+            .getCount();
+          if (conflict) return "SCHEDULE_CONFLICT";
+        }
+        return await manager.save(ContestEntity, contest);
+      });
+    }
     return await this.contestRepository.save(contest);
   }
 

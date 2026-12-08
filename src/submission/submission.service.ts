@@ -43,7 +43,8 @@ import { MinioSignFor, FileService } from "@/file/file.service";
 import { ConfigService } from "@/config/config.service";
 import { FileEntity } from "@/file/file.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "@/user/user-privilege.service";
-import { ContestService, ContestPermissionType } from "@/contest/contest.service";
+import { ContestService, ContestPermissionType, RegisteredContestSubmissionScope } from "@/contest/contest.service";
+
 import { ContestEntity } from "@/contest/contest.entity";
 import { GroupService } from "@/group/group.service";
 
@@ -51,6 +52,8 @@ import { MetricsService } from "@/metrics/metrics.service";
 import { ProblemReviewService } from "@/problem-review/problem-review.service";
 import { HackAttemptEntity, HackState } from "@/hack/hack.entity";
 import { extraTestLock, isExtraTestSubmission } from "@/hack/extra-test.types";
+
+import { submissionAuthorScope } from "./submission-author-scope";
 
 import { SubmissionProgress, SubmissionProgressType } from "./submission-progress.interface";
 import { SubmissionContent } from "./submission-content.interface";
@@ -292,12 +295,20 @@ export class SubmissionService
       // Group admins can read submissions by members of their managed groups.
       case SubmissionPermissionType.View:
         if (!user) return false;
-        if (user.isAdmin || user.id === submission.submitterId) return true;
-        if (await this.groupService.isGroupAdminOfUser(user.id, submission.submitterId)) return true;
         if (submission.contestId) {
           const contest = await this.contestService.findContestById(submission.contestId);
+          if (contest?.groupIds) {
+            if (user.isAdmin || (await this.contestService.canViewAllContestSubmissions(user, contest))) return true;
+            return user.id === submission.submitterId
+              ? await this.contestService.userHasPermission(user, contest, ContestPermissionType.View)
+              : await this.canViewOtherSubmissions(user, contest, submission.problemId);
+          }
+          if (user.isAdmin || user.id === submission.submitterId) return true;
+          if (await this.groupService.isGroupAdminOfUser(user.id, submission.submitterId)) return true;
           return !!contest && (await this.canViewOtherSubmissions(user, contest, submission.problemId));
         }
+        if (user.isAdmin || user.id === submission.submitterId) return true;
+        if (await this.groupService.isGroupAdminOfUser(user.id, submission.submitterId)) return true;
         return (
           (await this.canViewOtherSubmissions(user, undefined, submission.problemId)) &&
           (await this.problemService.userHasPermission(
@@ -358,22 +369,25 @@ export class SubmissionService
     allowedSubmitterIds?: number[],
     otherSubmissionContestIds?: number[],
     viewerId?: number,
-    allowOtherPractice = true
+    allowOtherPractice?: boolean,
+    contestScope?: RegisteredContestSubmissionScope
   ): Promise<{ result: SubmissionEntity[]; hasSmallerId: boolean; hasLargerId: boolean }> {
     const queryBuilder = this.submissionRepository.createQueryBuilder();
+    const includeOtherPractice = allowOtherPractice ?? true;
 
     if (allowedSubmitterIds) {
       if (allowedSubmitterIds.length === 0) queryBuilder.andWhere("1 = 0");
       else
         queryBuilder.andWhere(
           new Brackets(scope => {
-            scope.where("submitterId IN (:...allowedSubmitterIds)", { allowedSubmitterIds });
-            if (!otherSubmissionContestIds || (!allowOtherPractice && !otherSubmissionContestIds.length)) return;
+            if (contestScope) scope.where(submissionAuthorScope(queryBuilder.alias, allowedSubmitterIds, contestScope));
+            else scope.where("submitterId IN (:...allowedSubmitterIds)", { allowedSubmitterIds });
+            if (!otherSubmissionContestIds || (!includeOtherPractice && !otherSubmissionContestIds.length)) return;
             scope.orWhere(
               new Brackets(others => {
                 others.where(
                   new Brackets(resources => {
-                    if (allowOtherPractice) {
+                    if (includeOtherPractice) {
                       resources.where(
                         problemId
                           ? "contestId IS NULL"

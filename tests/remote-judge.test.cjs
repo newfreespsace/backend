@@ -758,6 +758,43 @@ test("contest context selects by original time, checks membership and rejects hi
   assert.equal(imported.length, 0);
 });
 
+test("new contests attribute delayed remote results using the original time and the registration window", async () => {
+  const service = Object.create(RemoteJudgeService.prototype);
+  const imported = [];
+  const interval = { start: 1700000000, join: 1700000010, withdraw: 1700000070, end: 1700000100 };
+  service.problems = {
+    lockProblemById: async (_, __, callback) => callback(problem()),
+    getProblemJudgeInfo: async () => [{}, true],
+    userHasPermission: async () => false
+  };
+  service.contests = {
+    getContestAccessRestriction: async () => [{ id: 99 }],
+    findContestById: async id => ({ id, problemIds: [7], groupIds: [20, 30] }),
+    getSubmissionPhase: (_, date) => (+date < interval.end * 1000 ? "official" : null),
+    canSubmitInContest: async (_, contest, phase, originalTime) => {
+      assert.equal(contest.id, 20);
+      assert.equal(phase, "official");
+      return +originalTime >= interval.join * 1000 && +originalTime < interval.withdraw * 1000;
+    }
+  };
+  service.submissions = { importRemoteSubmission: async (_, __, ___, context) => imported.push(context) };
+  const account = { platform: Method.Codeforces, handle: "coder", verifiedAt: new Date(1690000000000) };
+  const watches = [
+    {
+      id: 1,
+      problemId: 7,
+      contestId: 20,
+      contestProblemIndex: 1,
+      startedAt: new Date(interval.start * 1000),
+      until: new Date(interval.end * 1000)
+    }
+  ];
+  for (const submittedAt of [interval.join - 1, interval.join, interval.withdraw]) {
+    await service.importResult(account, { id: 1 }, remote({ submittedAt }), [problem()], watches);
+  }
+  assert.deepEqual(imported, [{ id: 20, problemIndex: 1, phase: "official" }]);
+});
+
 test("binding proof is NSOJ- plus six letters and verifies unchanged on both platforms", async () => {
   for (const platform of [Method.Codeforces]) {
     const service = Object.create(RemoteJudgeService.prototype);

@@ -170,9 +170,10 @@ export class SubmissionController {
     contest?: ContestEntity
   ): Promise<boolean> {
     if (!submission.contestId) return false;
+    const relatedContest = contest || (await this.contestService.findContestById(submission.contestId));
+    if (relatedContest?.groupIds) return await this.contestService.shouldHideNoiResult(currentUser, relatedContest);
     if (currentUser && (await this.groupService.isGroupAdminOfUser(currentUser.id, submission.submitterId)))
       return false;
-    const relatedContest = contest || (await this.contestService.findContestById(submission.contestId));
     if (!relatedContest) return false;
     return await this.contestService.shouldHideNoiResult(currentUser, relatedContest);
   }
@@ -218,6 +219,11 @@ export class SubmissionController {
                 : SubmitResponseError.CONTEST_NOT_RUNNING
           };
         }
+        if (
+          contest.groupIds &&
+          !(await this.contestService.canSubmitInContest(currentUser, contest, contestPhase, submitTime))
+        )
+          return { error: SubmitResponseError.PERMISSION_DENIED };
       } else {
         // TODO: add "submit" permission
         if (!(await this.problemService.userHasPermission(currentUser, problem, ProblemPermissionType.View)))
@@ -316,14 +322,9 @@ export class SubmissionController {
       filterContest,
       problemIdForPermission
     );
+    const canViewAllContestSubmissions =
+      !!filterContest?.groupIds && (await this.contestService.canViewAllContestSubmissions(currentUser, filterContest));
     const allowedSubmitterIds = currentUser.isAdmin ? null : Array.from(new Set([currentUser.id, ...managedMemberIds]));
-    if (
-      !canViewOtherSubmissions &&
-      allowedSubmitterIds &&
-      filterSubmitter &&
-      !allowedSubmitterIds.includes(filterSubmitter.id)
-    )
-      return { error: QuerySubmissionResponseError.PERMISSION_DENIED };
 
     const hasViewProblemPermission =
       filterProblem &&
@@ -338,7 +339,7 @@ export class SubmissionController {
 
     const hideFilterContestResult =
       filterContest &&
-      managedMemberIds.length === 0 &&
+      (filterContest.groupIds || managedMemberIds.length === 0) &&
       (await this.contestService.shouldHideNoiResult(currentUser, filterContest));
     if (hideFilterContestResult) {
       if (!currentUser || (filterSubmitter && filterSubmitter.id !== currentUser.id)) {
@@ -361,12 +362,28 @@ export class SubmissionController {
       filterSubmitter = currentUser;
     }
 
+    const visibleContests = currentUser.isAdmin
+      ? []
+      : filterContest
+      ? [filterContest]
+      : (await this.contestService.queryContests(currentUser, 0, Number.MAX_SAFE_INTEGER, false))[0];
+    const contestScope = currentUser.isAdmin
+      ? undefined
+      : await this.contestService.getRegisteredContestSubmissionScope(currentUser, visibleContests);
+    if (
+      !canViewOtherSubmissions &&
+      !contestScope?.monitored.length &&
+      allowedSubmitterIds &&
+      filterSubmitter &&
+      !allowedSubmitterIds.includes(filterSubmitter.id)
+    )
+      return { error: QuerySubmissionResponseError.PERMISSION_DENIED };
+
     let otherSubmissionContestIds: number[];
     if (canViewOtherSubmissions && !currentUser.isAdmin) {
       if (filterContest) otherSubmissionContestIds = [filterContest.id];
       else {
-        const [contests] = await this.contestService.queryContests(currentUser, 0, Number.MAX_SAFE_INTEGER, false);
-        otherSubmissionContestIds = contests
+        otherSubmissionContestIds = visibleContests
           .filter(contest => this.contestService.isEnded(contest))
           .map(contest => contest.id);
       }
@@ -386,7 +403,8 @@ export class SubmissionController {
       allowedSubmitterIds,
       otherSubmissionContestIds,
       currentUser.id,
-      !filterProblem || !!hasViewProblemPermission
+      !filterProblem || !!hasViewProblemPermission,
+      contestScope
     );
 
     const submissionMetas: SubmissionMetaDto[] = new Array(queryResult.result.length);
@@ -438,7 +456,7 @@ export class SubmissionController {
 
     return {
       submissions: submissionMetas,
-      permissionViewOthers: canViewOtherSubmissions,
+      permissionViewOthers: canViewOtherSubmissions || canViewAllContestSubmissions,
       progressSubscriptionKey:
         pendingSubmissionIds.length === 0
           ? null
@@ -674,11 +692,15 @@ export class SubmissionController {
 
     const canViewOtherStats = await this.submissionService.canViewOtherSubmissions(currentUser, undefined, problem.id);
     const visibleContests =
-      currentUser && !currentUser.isAdmin && canViewOtherStats
-        ? (await this.contestService.queryContests(currentUser, 0, Number.MAX_SAFE_INTEGER, false))[0]
-            .filter(contest => contest.problemIds.includes(problem.id) && this.contestService.isEnded(contest))
-            .map(contest => contest.id)
+      currentUser && !currentUser.isAdmin
+        ? (await this.contestService.queryContests(currentUser, 0, Number.MAX_SAFE_INTEGER, false))[0].filter(contest =>
+            contest.problemIds.includes(problem.id)
+          )
         : [];
+    const contestScope =
+      currentUser && !currentUser.isAdmin
+        ? await this.contestService.getRegisteredContestSubmissionScope(currentUser, visibleContests)
+        : undefined;
     const statistics = currentUser?.isAdmin
       ? this.submissionStatisticsService.querySubmissionStatisticsAndCount(
           problem,
@@ -694,7 +716,8 @@ export class SubmissionController {
           request.takeCount,
           [currentUser.id, ...(await this.groupService.getManagedMemberIds(currentUser.id))],
           canViewOtherStats,
-          visibleContests
+          visibleContests.filter(contest => this.contestService.isEnded(contest)).map(contest => contest.id),
+          contestScope
         )
       : Promise.resolve<[SubmissionEntity[], number]>([[], 0]);
     const [[submissions, count], scores, problemTitle] = await Promise.all([

@@ -99,9 +99,10 @@ export class AuthController {
       result.joinedGroupsCount = await this.groupService.getUserJoinedGroupsCount(user);
       result.userPrivileges = await this.userPrivilegeService.getUserPrivileges(user.id);
       result.userPreference = await this.userService.getUserPreference(user);
-      result.activeGroupContests = (await this.contestService.getContestAccessRestriction(user)).map(contest =>
-        this.contestService.getContestMeta(contest)
-      );
+      const restriction = await this.contestService.getContestRestrictionSchedule(user);
+      result.activeGroupContests = restriction.active.map(contest => this.contestService.getContestListMeta(contest));
+      if (restriction.nextChangeAt)
+        result.contestRestrictionRefreshAfterMs = Math.max(0, +restriction.nextChangeAt - Date.now());
     }
 
     if (request.jsonp)

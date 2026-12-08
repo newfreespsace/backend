@@ -33,6 +33,9 @@ export class ContestMetaDto {
   @ApiProperty()
   groupId?: number;
 
+  @ApiProperty({ type: [Number], required: false })
+  groupIds?: number[];
+
   @ApiProperty()
   holderId: number;
 

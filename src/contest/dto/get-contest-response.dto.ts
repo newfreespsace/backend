@@ -27,6 +27,12 @@ export class GetContestResponseDto {
   @ApiProperty({ type: GroupMetaDto })
   group?: GroupMetaDto;
 
+  @ApiProperty({ type: [GroupMetaDto], required: false })
+  groups?: GroupMetaDto[];
+
+  @ApiProperty({ type: [UserMetaDto], required: false })
+  activeParticipants?: UserMetaDto[];
+
   @ApiProperty({ type: [UserMetaDto] })
   admins?: UserMetaDto[];
 
@@ -40,6 +46,10 @@ export class GetContestResponseDto {
     viewStatistics: boolean;
     unveiled: boolean;
     canSubmit: boolean;
+    canViewSubmissions?: boolean;
+    canJoin?: boolean;
+    canCancelRegistration?: boolean;
+    withdrawn?: boolean;
     submissionState: ContestSubmissionState;
     postContestOpensAt: Date;
   };

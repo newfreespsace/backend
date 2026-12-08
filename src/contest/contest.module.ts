@@ -10,12 +10,13 @@ import { UserModule } from "@/user/user.module";
 
 import { ContestController } from "./contest.controller";
 import { ContestEntity } from "./contest.entity";
+import { ContestParticipantEntity } from "./contest-participant.entity";
 import { ContestPlayerEntity } from "./contest-player.entity";
 import { ContestService } from "./contest.service";
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([ContestEntity, ContestPlayerEntity, SubmissionEntity]),
+    TypeOrmModule.forFeature([ContestEntity, ContestParticipantEntity, ContestPlayerEntity, SubmissionEntity]),
     forwardRef(() => DiscussionModule),
     forwardRef(() => GroupModule),
     forwardRef(() => ProblemModule),

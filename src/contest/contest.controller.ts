@@ -15,6 +15,10 @@ import { UserService } from "@/user/user.service";
 import { ContestPermissionType, ContestService } from "./contest.service";
 import { ContestSubmissionState } from "./contest-submission-state.enum";
 import { ContestRanklistScope } from "./contest-player.entity";
+import {
+  SaveContestParticipationRequestDto,
+  SaveContestParticipationResponseDto
+} from "./dto/save-contest-participation.dto";
 
 import {
   GetContestRanklistRequestDto,
@@ -66,7 +70,7 @@ export class ContestController {
       const contests = restrictedContests.slice(request.skipCount, request.skipCount + request.takeCount);
       return {
         count: restrictedContests.length,
-        result: contests.map(contest => this.contestService.getContestMeta(contest)),
+        result: contests.map(contest => this.contestService.getContestListMeta(contest)),
         permissions: {
           createContest: false,
           filterNonpublic: false
@@ -85,7 +89,7 @@ export class ContestController {
     const canCreate = await this.contestService.userHasPermission(currentUser, null, ContestPermissionType.Create);
     return {
       count,
-      result: contests.map(contest => this.contestService.getContestMeta(contest)),
+      result: contests.map(contest => this.contestService.getContestListMeta(contest)),
       permissions: {
         createContest: canCreate,
         filterNonpublic: canCreate
@@ -111,7 +115,9 @@ export class ContestController {
   ): Promise<GetContestResponseDto> {
     const contest = await this.contestService.findContestById(request.contestId);
     if (!contest) return { error: GetContestResponseError.NO_SUCH_CONTEST };
-    if (!(await this.contestService.userHasPermission(currentUser, contest, ContestPermissionType.View)))
+    const registeredContest = !!contest.groupIds;
+    const viewPermission = registeredContest ? ContestPermissionType.ViewAnnouncement : ContestPermissionType.View;
+    if (!(await this.contestService.userHasPermission(currentUser, contest, viewPermission)))
       return { error: GetContestResponseError.PERMISSION_DENIED };
 
     const manage = await this.contestService.userHasPermission(currentUser, contest, ContestPermissionType.Manage);
@@ -125,27 +131,49 @@ export class ContestController {
       contest,
       ContestPermissionType.ViewStatistics
     );
-    const unveiled = this.contestService.isUnveiled(contest, currentUser);
+    const viewContent =
+      !registeredContest ||
+      (await this.contestService.userHasPermission(currentUser, contest, ContestPermissionType.View));
+    const unveiled = viewContent && this.contestService.isUnveiled(contest, currentUser);
     const submissionState = this.contestService.getSubmissionState(contest);
     const ranklistScope =
       submissionState === ContestSubmissionState.PostContest
         ? ContestRanklistScope.Combined
         : ContestRanklistScope.Official;
-    if (ranklistScope === ContestRanklistScope.Combined) await this.contestService.ensureCombinedRanklist(contest);
+    if (unveiled && ranklistScope === ContestRanklistScope.Combined)
+      await this.contestService.ensureCombinedRanklist(contest);
 
-    const [holder, group, admins, problems] = await Promise.all([
-      this.userService.findUserById(contest.holderId),
-      contest.groupId ? this.groupService.findGroupById(contest.groupId) : null,
-      this.userService.findUsersByExistingIds(contest.adminIds),
-      unveiled
-        ? this.contestService.getContestProblems(contest, request.locale, currentUser, viewStatistics, ranklistScope)
-        : []
-    ]);
+    const [holder, group, groups, admins, problems, registration, activeParticipants, canViewAllSubmissions] =
+      await Promise.all([
+        this.userService.findUserById(contest.holderId),
+        contest.groupId ? this.groupService.findGroupById(contest.groupId) : null,
+        registeredContest ? this.groupService.findGroupsByExistingIds(contest.groupIds) : null,
+        this.userService.findUsersByExistingIds(contest.adminIds),
+        unveiled
+          ? this.contestService.getContestProblems(contest, request.locale, currentUser, viewStatistics, ranklistScope)
+          : [],
+        registeredContest ? this.contestService.getRegistration(currentUser, contest) : null,
+        registeredContest && manage && this.contestService.isRunning(contest)
+          ? this.contestService.getActiveParticipants(contest)
+          : null,
+        registeredContest && this.contestService.canViewAllContestSubmissions(currentUser, contest)
+      ]);
 
     return {
-      meta: this.contestService.getContestMeta(contest),
+      meta:
+        registeredContest && !unveiled
+          ? this.contestService.getContestListMeta(contest)
+          : this.contestService.getContestMeta(contest),
       holder: await this.userService.getUserMeta(holder, currentUser),
       group: group && (await this.groupService.getGroupMeta(group)),
+      groups: groups
+        ? await Promise.all(groups.filter(Boolean).map(item => this.groupService.getGroupMeta(item)))
+        : undefined,
+      activeParticipants: activeParticipants
+        ? await Promise.all(
+            activeParticipants.filter(Boolean).map(user => this.userService.getUserMeta(user, currentUser))
+          )
+        : undefined,
       admins: await Promise.all(admins.filter(Boolean).map(admin => this.userService.getUserMeta(admin, currentUser))),
       problems,
       permissions: {
@@ -153,12 +181,33 @@ export class ContestController {
         viewRanklist,
         viewStatistics,
         unveiled,
-        canSubmit:
-          submissionState === ContestSubmissionState.Official || submissionState === ContestSubmissionState.PostContest,
+        canSubmit: registeredContest
+          ? await this.contestService.canSubmitInContest(
+              currentUser,
+              contest,
+              this.contestService.getSubmissionPhase(contest)
+            )
+          : submissionState === ContestSubmissionState.Official ||
+            submissionState === ContestSubmissionState.PostContest,
+        canViewSubmissions: registeredContest ? unveiled || canViewAllSubmissions : undefined,
+        canJoin: registeredContest && !registration && (await this.contestService.canRegister(currentUser, contest)),
+        canCancelRegistration: !!registration && new Date() < contest.startTime,
+        withdrawn: !!registration?.withdrawnAt,
         submissionState,
         postContestOpensAt: this.contestService.getPostContestSubmissionOpenTime(contest)
       }
     };
+  }
+
+  @Post("saveContestParticipation")
+  @ApiBearerAuth()
+  @ApiOkResponse({ type: SaveContestParticipationResponseDto })
+  async saveContestParticipation(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: SaveContestParticipationRequestDto
+  ): Promise<SaveContestParticipationResponseDto> {
+    const error = await this.contestService.saveParticipation(currentUser, request);
+    return error ? { error } : {};
   }
 
   @Post("saveContest")
@@ -323,8 +372,14 @@ export class ContestController {
         running: this.contestService.isRunning(contest),
         ended: this.contestService.isEnded(contest),
         canGoToProblemSet: !!currentUser?.isAdmin || (this.contestService.isEnded(contest) && problem.isPublic),
-        canSubmit:
-          submissionState === ContestSubmissionState.Official || submissionState === ContestSubmissionState.PostContest,
+        canSubmit: contest.groupIds
+          ? await this.contestService.canSubmitInContest(
+              currentUser,
+              contest,
+              this.contestService.getSubmissionPhase(contest)
+            )
+          : submissionState === ContestSubmissionState.Official ||
+            submissionState === ContestSubmissionState.PostContest,
         submissionState,
         postContestOpensAt: this.contestService.getPostContestSubmissionOpenTime(contest)
       }

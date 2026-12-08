@@ -3,9 +3,13 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { Brackets, DataSource } from "typeorm";
 
+import type { RegisteredContestSubmissionScope } from "@/contest/contest.service";
+
 import { logger } from "@/logger";
 import { RedisService } from "@/redis/redis.service";
 import { ProblemEntity } from "@/problem/problem.entity";
+
+import { submissionAuthorScope } from "./submission-author-scope";
 
 import { SubmissionEntity } from "./submission.entity";
 import { SubmissionStatus } from "./submission-status.enum";
@@ -169,7 +173,8 @@ export class SubmissionStatisticsService {
     take: number,
     permittedAuthors: number[],
     canViewOthers: boolean,
-    visibleContests: number[]
+    visibleContests: number[],
+    contestScope?: RegisteredContestSubmissionScope
   ): Promise<[SubmissionEntity[], number]> {
     const { field, sort } = submissionStatisticsFields[statisticsType];
     const ranked = this.connection
@@ -188,7 +193,7 @@ export class SubmissionStatisticsService {
       .andWhere(`candidate.${field} IS NOT NULL`)
       .andWhere(
         new Brackets(scope => {
-          scope.where("candidate.submitterId IN (:...permittedAuthors)", { permittedAuthors });
+          scope.where(submissionAuthorScope("candidate", permittedAuthors, contestScope));
           if (!canViewOthers) return;
           scope.orWhere(
             new Brackets(resources => {

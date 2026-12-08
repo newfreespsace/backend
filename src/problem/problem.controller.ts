@@ -860,8 +860,8 @@ export class ProblemController {
       };
 
     let canDownload = await this.problemService.userHasPermission(currentUser, problem, ProblemPermissionType.View);
-    if (!canDownload && request.contestId && request.contestProblemIndex) {
-      const contest = await this.contestService.findContestById(request.contestId);
+    const contest = request.contestId && (await this.contestService.findContestById(request.contestId));
+    if (contest?.groupIds || (!canDownload && contest && request.contestProblemIndex)) {
       canDownload =
         !!contest &&
         contest.problemIds[request.contestProblemIndex - 1] === problem.id &&

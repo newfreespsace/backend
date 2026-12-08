@@ -8,7 +8,8 @@ export enum SaveContestResponseError {
   NO_SUCH_PROBLEM = "NO_SUCH_PROBLEM",
   GROUP_REQUIRED = "GROUP_REQUIRED",
   NO_SUCH_GROUP = "NO_SUCH_GROUP",
-  NO_SUCH_USER = "NO_SUCH_USER"
+  NO_SUCH_USER = "NO_SUCH_USER",
+  SCHEDULE_CONFLICT = "SCHEDULE_CONFLICT"
 }
 
 export class SaveContestResponseDto {

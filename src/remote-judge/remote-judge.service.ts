@@ -411,7 +411,11 @@ export class RemoteJudgeService implements OnModuleInit, OnModuleDestroy {
       const account = await this.accounts.findOneBy({ userId: user.id, platform });
       if (account) {
         const [, submittable] = await this.problems.getProblemJudgeInfo(problem);
-        if (submittable) {
+        if (
+          submittable &&
+          (!contest?.groupIds ||
+            (await this.contests.canSubmitInContest(user, contest, this.contests.getSubmissionPhase(contest))))
+        ) {
           submissionIntent = platform === SubmissionMethod.Codeforces && request.submissionIntent === true;
           const firstVisit = await this.lockService.lock(`RemoteWatch_${account.id}_${problem.id}`, async () => {
             const now = new Date();
@@ -645,16 +649,18 @@ export class RemoteJudgeService implements OnModuleInit, OnModuleDestroy {
           )
           .sort((a, b) => +b.startedAt - +a.startedAt || b.id - a.id);
         for (const watch of matchingWatches) {
-          if (restricted.length && !restricted.some(item => item.id === watch.contestId)) continue;
           const contest = await this.contests.findContestById(watch.contestId);
-          if (
-            !contest ||
-            contest.problemIds[watch.contestProblemIndex - 1] !== problem.id ||
+          if (!contest || contest.problemIds[watch.contestProblemIndex - 1] !== problem.id) continue;
+          const submittedAt = new Date(row.submittedAt * 1000);
+          const phase = this.contests.getSubmissionPhase(contest, submittedAt);
+          if (!phase) continue;
+          if (contest.groupIds) {
+            if (!(await this.contests.canSubmitInContest(user, contest, phase, submittedAt))) continue;
+          } else if (
+            (restricted.length && !restricted.some(item => item.id === contest.id)) ||
             !(await this.contests.userHasPermission(user, contest, ContestPermissionType.View))
           )
             continue;
-          const phase = this.contests.getSubmissionPhase(contest, new Date(row.submittedAt * 1000));
-          if (!phase) continue;
           contestContext = { id: contest.id, problemIndex: watch.contestProblemIndex, phase };
           break;
         }

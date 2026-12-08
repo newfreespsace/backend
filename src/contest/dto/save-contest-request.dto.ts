@@ -58,6 +58,12 @@ export class SaveContestRequestDto {
   @IsInt()
   groupId?: number;
 
+  @ApiProperty({ type: [Number], required: false })
+  @IsOptional()
+  @IsArray()
+  @IsInt({ each: true })
+  groupIds?: number[];
+
   @ApiProperty({ type: [Number] })
   @IsArray()
   problemIds: number[];
